@@ -9,6 +9,7 @@ import {
   sanitizeCurvePoints,
   type ImageHistogram,
 } from '@core/imaging/curves';
+import { StudioSlider } from './StudioSlider';
 
 type ChannelKey = 'master' | 'r' | 'g' | 'b';
 
@@ -38,8 +39,8 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
   const svgRef = useRef<SVGSVGElement>(null);
   const sessionRef = useRef<string>('');
 
-  const W = 244;
-  const H = 184;
+  const W = 256;
+  const H = 192;
 
   const activePoints = useMemo(
     () => sanitizeCurvePoints(curves[channel]),
@@ -96,14 +97,13 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
     sessionRef.current = `${coalescePrefix}:curve:${channel}:${Date.now()}`;
     const [nx, ny] = eventToNormPoint(e);
 
-    // Hit-test existing control points within 12px
     let hitIdx = -1;
     let bestDist = Infinity;
     for (let i = 0; i < activePoints.length; i++) {
       const dx = (activePoints[i][0] - nx) * W;
       const dy = (activePoints[i][1] - ny) * H;
       const d = Math.hypot(dx, dy);
-      if (d <= 13 && d < bestDist) {
+      if (d <= 14 && d < bestDist) {
         bestDist = d;
         hitIdx = i;
       }
@@ -114,7 +114,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
       return;
     }
 
-    // Insert new control point (cap at 14 points for clean splines)
     if (activePoints.length >= 14) return;
     const nextPts = sanitizeCurvePoints([...activePoints, [nx, ny]]);
     let insertedIdx = nextPts.findIndex(
@@ -132,7 +131,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
     const pts = activePoints.slice();
     if (draggingIdx < 0 || draggingIdx >= pts.length) return;
 
-    // Constrain X between neighboring points so index never flips mid-drag!
     const minX = draggingIdx === 0 ? 0 : pts[draggingIdx - 1][0] + 0.015;
     const maxX =
       draggingIdx === pts.length - 1 ? 1 : pts[draggingIdx + 1][0] - 0.015;
@@ -150,7 +148,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
   };
 
   const handlePointDoubleClick = (idx: number) => {
-    // Keep at least 2 endpoints
     if (activePoints.length <= 2 || idx === 0 || idx === activePoints.length - 1) {
       return;
     }
@@ -186,7 +183,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
 
   return (
     <div className="curves-widget">
-      {/* Channel Selector Pills + Reset */}
       <div className="curve-channel-bar">
         <div style={{ display: 'flex', gap: 4 }}>
           {CHANNEL_META.map((ch) => {
@@ -210,10 +206,7 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
               >
                 <span>{ch.label}</span>
                 {modified && (
-                  <span
-                    className="mod-dot"
-                    style={{ background: ch.color }}
-                  />
+                  <span className="mod-dot" style={{ background: ch.color }} />
                 )}
               </button>
             );
@@ -230,7 +223,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
         </button>
       </div>
 
-      {/* Interactive Spline & Histogram Box */}
       <div className="curve-graph-wrap">
         <svg
           ref={svgRef}
@@ -240,7 +232,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
         >
-          {/* Quarter-tone Lightroom grid */}
           {[0.25, 0.5, 0.75].map((g) => (
             <React.Fragment key={g}>
               <line
@@ -248,7 +239,7 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
                 y1={0}
                 x2={g * W}
                 y2={H}
-                stroke="rgba(255,255,255,0.07)"
+                stroke="rgba(255,255,255,0.06)"
                 strokeWidth="1"
               />
               <line
@@ -256,13 +247,12 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
                 y1={g * H}
                 x2={W}
                 y2={g * H}
-                stroke="rgba(255,255,255,0.07)"
+                stroke="rgba(255,255,255,0.06)"
                 strokeWidth="1"
               />
             </React.Fragment>
           ))}
 
-          {/* Diagonal baseline */}
           <line
             x1={0}
             y1={H}
@@ -273,19 +263,17 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
             strokeWidth="1"
           />
 
-          {/* Live Histogram Backdrop */}
           {histogramPath && (
             <polygon
               points={histogramPath}
               fill={
                 channel === 'master'
                   ? 'rgba(255, 255, 255, 0.11)'
-                  : `${activeMeta.color}22`
+                  : `${activeMeta.color}26`
               }
             />
           )}
 
-          {/* Ghost inactive channel curves */}
           {CHANNEL_META.filter(
             (c) => c.id !== channel && !isIdentityPointCurve(curves[c.id])
           ).map((c) => (
@@ -299,7 +287,6 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
             />
           ))}
 
-          {/* Active spline curve */}
           <polyline
             fill="none"
             stroke={activeMeta.color}
@@ -307,14 +294,13 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
             points={buildSvgPolyline(channel)}
           />
 
-          {/* Draggable Control Nodes */}
           {activePoints.map(([px, py], idx) => (
             <circle
               key={idx}
               cx={px * W}
               cy={(1 - py) * H}
-              r={draggingIdx === idx ? 5.8 : 4.5}
-              fill={draggingIdx === idx ? activeMeta.color : '#18181c'}
+              r={draggingIdx === idx ? 5.8 : 4.6}
+              fill={draggingIdx === idx ? activeMeta.color : '#141418'}
               stroke={activeMeta.color}
               strokeWidth="2"
               style={{ cursor: 'grab' }}
@@ -326,11 +312,10 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
           ))}
         </svg>
         <div className="curve-hint">
-          Click to add point · Drag to bend · Double-click point to remove
+          Click to add point · Drag to bend · Double-click point to delete
         </div>
       </div>
 
-      {/* Quick Curve Presets + Parametric Toggle */}
       <div className="curve-preset-row">
         {(
           Object.keys(CURVE_PRESETS) as Array<keyof typeof CURVE_PRESETS>
@@ -364,9 +349,8 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
         </button>
       </div>
 
-      {/* Lightroom Parametric Region Sliders */}
       {showParametric && (
-        <div style={{ marginTop: 8 }}>
+        <div style={{ marginTop: 10 }}>
           {(
             [
               ['parametricHighlights', 'Highlights'],
@@ -375,29 +359,22 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
               ['parametricShadows', 'Shadows'],
             ] as const
           ).map(([field, label]) => (
-            <div className="control-row compact" key={field}>
-              <div
-                className="control-label-line"
-                onDoubleClick={() => onChange({ ...curves, [field]: 0 })}
-                title="Double-click to reset to 0"
-              >
-                <span>{label}</span>
-                <span className="control-val">{curves[field]}</span>
-              </div>
-              <input
-                type="range"
-                min={-100}
-                max={100}
-                step={1}
-                value={curves[field]}
-                onChange={(e) =>
-                  onChange(
-                    { ...curves, [field]: Number(e.target.value) },
-                    `${coalescePrefix}:${field}`
-                  )
-                }
-              />
-            </div>
+            <StudioSlider
+              key={field}
+              label={label}
+              value={curves[field]}
+              min={-100}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v) =>
+                onChange(
+                  { ...curves, [field]: v },
+                  `${coalescePrefix}:${field}`
+                )
+              }
+              onReset={() => onChange({ ...curves, [field]: 0 })}
+            />
           ))}
         </div>
       )}

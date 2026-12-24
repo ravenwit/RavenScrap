@@ -17,6 +17,7 @@ import {
 import { toolRegistry } from '@core/registries/registry';
 import { renderViewportFrame } from '@engine/renderer/compositor';
 import { WorkspacePointerController } from '@engine/viewport/pointerController';
+import { ToolRail } from '@ui/toolbar/ToolRail';
 import { useEditorStore } from '@ui/store/useEditorStore';
 
 const QUICK_BRUSH_STYLES = [
@@ -242,7 +243,7 @@ export const CanvasWorkspace: React.FC = () => {
           <h2>Welcome to RavenScrap</h2>
           <p>
             Import your own photos (or drop them anywhere on the table), then draw
-            rip lines or freehand cutouts to tear and layer scraps together.
+            rip lines or freehand cutouts to tear, mask, grade, and layer scraps together.
           </p>
           <input
             ref={filePickerRef}
@@ -258,13 +259,18 @@ export const CanvasWorkspace: React.FC = () => {
           />
           <div className="welcome-actions">
             <button
+              type="button"
               className="btn btn-primary"
               onClick={() => filePickerRef.current?.click()}
             >
               <ImagePlus size={15} />
               <span>Import Photos</span>
             </button>
-            <button className="btn" onClick={loadSampleStarterPhotos}>
+            <button
+              type="button"
+              className="btn"
+              onClick={loadSampleStarterPhotos}
+            >
               <Sparkles size={15} />
               <span>Load 3 Sample Photos</span>
             </button>
@@ -272,134 +278,152 @@ export const CanvasWorkspace: React.FC = () => {
         </div>
       )}
 
-      {(isMultiRipActive || isBrushActive || primarySelectedId) &&
-        doc.layers.length > 0 && (
-          <div className="floating-context-bar">
-            {isMultiRipActive ? (
-              <>
-                <span style={{ fontSize: 12, color: '#fde68a', padding: '0 4px' }}>
-                  {queuedRipStrokes.length === 0
-                    ? 'Sketch multiple tear lines, then tap Rip'
-                    : `${queuedRipStrokes.length} tear line(s) ready`}
-                </span>
-                <button
-                  className="btn btn-primary btn-sm"
-                  disabled={queuedRipStrokes.length === 0}
-                  onClick={executeQueuedMultiRip}
-                >
-                  <Scissors size={13} />
-                  <span>Rip All ({queuedRipStrokes.length})</span>
-                </button>
-                {queuedRipStrokes.length > 0 && (
+      {/* Contextual Action Pill stacked cleanly above the Figma UI3 Floating Tool Dock */}
+      <div className="figma-bottom-hud">
+        {(isMultiRipActive || isBrushActive || primarySelectedId) &&
+          doc.layers.length > 0 && (
+            <div className="floating-context-bar">
+              {isMultiRipActive ? (
+                <>
+                  <span style={{ fontSize: 11.5, color: '#fde68a', padding: '0 4px' }}>
+                    {queuedRipStrokes.length === 0
+                      ? 'Sketch multiple tear lines, then tap Rip'
+                      : `${queuedRipStrokes.length} tear line(s) ready`}
+                  </span>
                   <button
-                    className="btn btn-sm"
-                    title="Clear queued tear lines"
-                    onClick={clearQueuedMultiRip}
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={queuedRipStrokes.length === 0}
+                    onClick={executeQueuedMultiRip}
                   >
-                    <X size={13} />
+                    <Scissors size={13} />
+                    <span>Rip All ({queuedRipStrokes.length})</span>
                   </button>
-                )}
-              </>
-            ) : isBrushActive ? (
-              <>
-                <button
-                  className={`btn btn-sm ${
-                    brushParams.brushMode !== 'erase' ? 'btn-primary' : ''
-                  }`}
-                  title="Paint Mask (+)"
-                  onClick={() => setToolParam('mask-brush', 'brushMode', 'paint')}
-                >
-                  <Paintbrush size={13} />
-                  <span>+</span>
-                </button>
-                <button
-                  className={`btn btn-sm ${
-                    brushParams.brushMode === 'erase' ? 'btn-primary' : ''
-                  }`}
-                  title="Erase Mask (-)"
-                  onClick={() => setToolParam('mask-brush', 'brushMode', 'erase')}
-                >
-                  <Eraser size={13} />
-                  <span>-</span>
-                </button>
-
-                {QUICK_BRUSH_STYLES.map((st) => (
-                  <button
-                    key={st.id}
-                    className={`mini-chip ${
-                      (brushParams.brushStyle ?? 'soft-round') === st.id
-                        ? 'active'
-                        : ''
-                    }`}
-                    onClick={() => setToolParam('mask-brush', 'brushStyle', st.id)}
-                  >
-                    {st.label}
-                  </button>
-                ))}
-
-                <button
-                  className={`btn btn-sm ${showMaskOverlay ? 'btn-ruby-active' : ''}`}
-                  title="Toggle Ruby Red Mask Overlay (O)"
-                  onClick={toggleMaskOverlay}
-                >
-                  <Eye size={13} />
-                </button>
-
-                {activeMaskTarget.kind === 'adjustment-mask' && (
-                  <button
-                    className="btn btn-sm"
-                    title="Adjust Tone, Curves & Color for this mask"
-                    onClick={() => setInspectorTab('develop')}
-                  >
-                    <Sliders size={13} />
-                    <span>Develop</span>
-                  </button>
-                )}
-              </>
-            ) : (
-              primarySelectedId && (
+                  {queuedRipStrokes.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Clear queued tear lines"
+                      onClick={clearQueuedMultiRip}
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </>
+              ) : isBrushActive ? (
                 <>
                   <button
-                    className="btn btn-sm"
-                    title="Re-roll organic tear pattern seed"
-                    onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
+                    type="button"
+                    className={`btn btn-sm ${
+                      brushParams.brushMode !== 'erase' ? 'btn-primary' : ''
+                    }`}
+                    title="Paint Mask (+)"
+                    onClick={() => setToolParam('mask-brush', 'brushMode', 'paint')}
                   >
-                    <Dices size={14} />
-                    <span>Re-roll Edge</span>
+                    <Paintbrush size={12} />
+                    <span>+</span>
                   </button>
                   <button
-                    className="btn btn-sm"
-                    title="Flip Horizontal"
-                    onClick={() => flipSelectedLayers('x')}
+                    type="button"
+                    className={`btn btn-sm ${
+                      brushParams.brushMode === 'erase' ? 'btn-primary' : ''
+                    }`}
+                    title="Erase Mask (-)"
+                    onClick={() => setToolParam('mask-brush', 'brushMode', 'erase')}
                   >
-                    <FlipHorizontal2 size={14} />
+                    <Eraser size={12} />
+                    <span>-</span>
                   </button>
+
+                  {QUICK_BRUSH_STYLES.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      className={`mini-chip ${
+                        (brushParams.brushStyle ?? 'soft-round') === st.id
+                          ? 'active'
+                          : ''
+                      }`}
+                      onClick={() => setToolParam('mask-brush', 'brushStyle', st.id)}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+
                   <button
-                    className="btn btn-sm"
-                    title="Flip Vertical"
-                    onClick={() => flipSelectedLayers('y')}
+                    type="button"
+                    className={`btn btn-sm ${showMaskOverlay ? 'btn-ruby-active' : ''}`}
+                    title="Toggle Ruby Red Mask Overlay (O)"
+                    onClick={toggleMaskOverlay}
                   >
-                    <FlipVertical2 size={14} />
+                    <Eye size={12} />
                   </button>
-                  <button
-                    className="btn btn-sm"
-                    title="Duplicate Piece (Cmd/Ctrl+D)"
-                    onClick={duplicateSelectedLayer}
-                  >
-                    <Copy size={14} />
-                  </button>
-                  <button
-                    className="btn btn-sm btn-danger"
-                    title="Delete Piece (Backspace)"
-                    onClick={deleteSelectedLayers}
-                  >
-                    <Trash2 size={14} />
-                  </button>
+
+                  {activeMaskTarget.kind === 'adjustment-mask' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Adjust Tone, Curves & Color for this mask"
+                      onClick={() => setInspectorTab('develop')}
+                    >
+                      <Sliders size={12} />
+                      <span>Develop</span>
+                    </button>
+                  )}
                 </>
-              )
-            )}
-          </div>
-        )}
+              ) : (
+                primarySelectedId && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Re-roll organic tear pattern seed"
+                      onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
+                    >
+                      <Dices size={13} />
+                      <span>Re-roll Edge</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Flip Horizontal"
+                      onClick={() => flipSelectedLayers('x')}
+                    >
+                      <FlipHorizontal2 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Flip Vertical"
+                      onClick={() => flipSelectedLayers('y')}
+                    >
+                      <FlipVertical2 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Duplicate Piece (Cmd/Ctrl+D)"
+                      onClick={duplicateSelectedLayer}
+                    >
+                      <Copy size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      title="Delete Piece (Backspace)"
+                      onClick={deleteSelectedLayers}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </>
+                )
+              )}
+            </div>
+          )}
+
+        {/* Figma UI3 Floating Bottom Tool Dock */}
+        <ToolRail />
+      </div>
     </main>
   );
 };

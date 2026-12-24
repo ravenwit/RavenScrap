@@ -7,6 +7,7 @@ import {
   FolderOpen,
   ImagePlus,
   Maximize2,
+  PanelLeft,
   PanelRight,
   Redo2,
   Undo2,
@@ -17,11 +18,18 @@ import { useEditorStore } from '@ui/store/useEditorStore';
 import { createProjectZipArchive } from '@plugins/exporters/exporters';
 
 interface TopBarProps {
-  isSidebarOpen: boolean;
-  onToggleSidebar: () => void;
+  isLeftOpen: boolean;
+  isRightOpen: boolean;
+  onToggleLeft: () => void;
+  onToggleRight: () => void;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({ isSidebarOpen, onToggleSidebar }) => {
+export const TopBar: React.FC<TopBarProps> = ({
+  isLeftOpen,
+  isRightOpen,
+  onToggleLeft,
+  onToggleRight,
+}) => {
   const photoInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
 
@@ -59,10 +67,20 @@ export const TopBar: React.FC<TopBarProps> = ({ isSidebarOpen, onToggleSidebar }
 
   return (
     <header className="studio-topbar">
+      {/* Left: Layers toggle + Brand + Project Name */}
       <div className="topbar-group">
+        <button
+          type="button"
+          className={`btn btn-icon ${isLeftOpen ? 'btn-subtle-active' : ''}`}
+          title="Toggle Layers Sidebar"
+          onClick={onToggleLeft}
+        >
+          <PanelLeft size={15} />
+        </button>
+
         <div className="brand-badge">
           <span className="brand-icon">
-            <Feather size={16} strokeWidth={2.4} />
+            <Feather size={15} strokeWidth={2.4} />
           </span>
           <span className="hide-tablet">RavenScrap</span>
         </div>
@@ -79,14 +97,26 @@ export const TopBar: React.FC<TopBarProps> = ({ isSidebarOpen, onToggleSidebar }
         />
 
         <span className="autosave-pill hide-tablet">
+          <span
+            className="status-dot"
+            style={{
+              background:
+                autoSaveStatus === 'error'
+                  ? '#ef4444'
+                  : autoSaveStatus === 'saving'
+                    ? '#f59e0b'
+                    : '#10b981',
+            }}
+          />
           {autoSaveStatus === 'saving'
-            ? 'Saving locally…'
+            ? 'Saving…'
             : autoSaveStatus === 'error'
-              ? 'Storage full'
-              : 'Saved offline'}
+              ? 'Quota full'
+              : 'Saved'}
         </span>
       </div>
 
+      {/* Center: Undo/Redo + Zoom Bar */}
       <div className="topbar-group">
         <input
           ref={photoInputRef}
@@ -113,107 +143,128 @@ export const TopBar: React.FC<TopBarProps> = ({ isSidebarOpen, onToggleSidebar }
         />
 
         <button
+          type="button"
           className="btn"
           title="Import one or more photos"
           onClick={() => photoInputRef.current?.click()}
         >
-          <ImagePlus size={15} />
+          <ImagePlus size={14} />
           <span>Add Photos</span>
         </button>
 
-        <button
-          className="btn btn-icon"
-          title="Undo (Cmd/Ctrl+Z)"
-          disabled={history.past.length === 0}
-          onClick={undo}
-        >
-          <Undo2 size={15} />
-        </button>
-        <button
-          className="btn btn-icon"
-          title="Redo (Cmd/Ctrl+Shift+Z)"
-          disabled={history.future.length === 0}
-          onClick={redo}
-        >
-          <Redo2 size={15} />
-        </button>
-
-        <div className="topbar-group hide-tablet">
+        <div className="topbar-pill-cluster">
           <button
-            className="btn btn-icon"
-            title="Zoom Out"
-            onClick={() => setCamera({ zoom: Math.max(0.1, camera.zoom / 1.2) })}
+            type="button"
+            className="cluster-icon-btn"
+            title="Undo (Cmd/Ctrl+Z)"
+            disabled={history.past.length === 0}
+            onClick={undo}
           >
-            <ZoomOut size={15} />
+            <Undo2 size={14} />
           </button>
-          <span style={{ minWidth: 44, textAlign: 'center', fontSize: 11.5, color: '#a8a6a1' }}>
-            {Math.round(camera.zoom * 100)}%
-          </span>
           <button
-            className="btn btn-icon"
+            type="button"
+            className="cluster-icon-btn"
+            title="Redo (Cmd/Ctrl+Shift+Z)"
+            disabled={history.future.length === 0}
+            onClick={redo}
+          >
+            <Redo2 size={14} />
+          </button>
+        </div>
+
+        <div className="topbar-pill-cluster hide-tablet">
+          <button
+            type="button"
+            className="cluster-icon-btn"
+            title="Zoom Out"
+            onClick={() => setCamera({ zoom: Math.max(0.08, camera.zoom / 1.2) })}
+          >
+            <ZoomOut size={14} />
+          </button>
+          <button
+            type="button"
+            className="cluster-zoom-readout"
+            title="Click to Fit Canvas to Screen"
+            onClick={() => fitCanvasToViewport()}
+          >
+            {Math.round(camera.zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            className="cluster-icon-btn"
             title="Zoom In"
             onClick={() => setCamera({ zoom: Math.min(5, camera.zoom * 1.2) })}
           >
-            <ZoomIn size={15} />
+            <ZoomIn size={14} />
           </button>
           <button
-            className="btn btn-icon"
-            title="Fit Canvas to Screen"
+            type="button"
+            className="cluster-icon-btn"
+            title="Fit Canvas"
             onClick={() => fitCanvasToViewport()}
           >
-            <Maximize2 size={14} />
+            <Maximize2 size={13} />
           </button>
         </div>
       </div>
 
+      {/* Right: Project File Actions + Export + Right Inspector Toggle */}
       <div className="topbar-group">
         <button
+          type="button"
           className="btn btn-icon hide-tablet"
           title="New Blank RavenScrap"
           onClick={() => {
             if (
               doc.layers.length === 0 ||
-              window.confirm('Start a new blank RavenScrap collage? (Current project is saved in browser storage; export .ravenscrap.zip to keep a file copy.)')
+              window.confirm(
+                'Start a new blank RavenScrap collage? (Current project is saved locally; export .ravenscrap.zip to keep an archive copy.)'
+              )
             ) {
               newProject();
             }
           }}
         >
-          <FilePlus2 size={15} />
+          <FilePlus2 size={14} />
         </button>
 
         <button
+          type="button"
           className="btn btn-icon"
           title="Open .ravenscrap.zip Project"
           onClick={() => projectInputRef.current?.click()}
         >
-          <FolderOpen size={15} />
+          <FolderOpen size={14} />
         </button>
 
         <button
+          type="button"
           className="btn hide-tablet"
           title="Save Portable .ravenscrap.zip Project File"
           onClick={handleSaveProjectZip}
         >
-          <FileArchive size={15} />
+          <FileArchive size={14} />
           <span>Save .zip</span>
         </button>
 
         <button
+          type="button"
           className="btn btn-primary"
           title="Export Finished Artwork up to 4K"
           onClick={() => setExportModalOpen(true)}
         >
-          <Download size={15} />
+          <Download size={14} />
           <span>Export</span>
         </button>
 
         <button
-          className={`btn btn-icon mobile-panel-toggle ${isSidebarOpen ? 'btn-primary' : ''}`}
-          title="Toggle Studio Panels"
-          onClick={onToggleSidebar}
+          type="button"
+          className={`btn btn-icon ${isRightOpen ? 'btn-subtle-active' : ''}`}
+          title="Toggle Properties Inspector"
+          onClick={onToggleRight}
         >
-          <PanelRight size={16} />
+          <PanelRight size={15} />
         </button>
       </div>
     </header>

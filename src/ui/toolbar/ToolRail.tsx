@@ -20,28 +20,33 @@ const ICON_MAP: Record<string, LucideIcon> = {
   Hand,
 };
 
+/**
+ * Figma UI3-inspired floating bottom-center Studio Tool Dock.
+ */
 export const ToolRail: React.FC = () => {
   const activeToolId = useEditorStore((s) => s.activeToolId);
   const setActiveTool = useEditorStore((s) => s.setActiveTool);
   const tools = toolRegistry.list();
 
   return (
-    <aside className="tool-rail" aria-label="Studio Tools">
+    <nav className="figma-floating-dock" aria-label="Studio Tools">
       {tools.map((tool) => {
         const Icon = ICON_MAP[tool.iconName] ?? MousePointer2;
         const isActive = tool.id === activeToolId;
         return (
           <button
             key={tool.id}
-            className={`tool-btn ${isActive ? 'active' : ''}`}
+            type="button"
+            className={`dock-tool-btn ${isActive ? 'active' : ''}`}
             title={`${tool.name} (${tool.shortcut}) — ${tool.description}`}
             onClick={() => setActiveTool(tool.id)}
           >
-            <Icon size={19} strokeWidth={2} />
-            <span className="tool-btn-label">{tool.shortLabel}</span>
+            <Icon size={17} strokeWidth={2.1} />
+            <span className="dock-tool-label">{tool.shortLabel}</span>
+            <kbd className="dock-tool-kbd">{tool.shortcut}</kbd>
           </button>
         );
       })}
-    </aside>
+    </nav>
   );
 };

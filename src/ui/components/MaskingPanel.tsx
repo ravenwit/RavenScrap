@@ -14,6 +14,7 @@ import type { FragmentLayer } from '@core/document/types';
 import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
 import { toolRegistry } from '@core/registries/registry';
 import { SchemaParamControls } from './SchemaParamControls';
+import { StudioSlider } from './StudioSlider';
 import { useEditorStore } from '@ui/store/useEditorStore';
 
 interface MaskingPanelProps {
@@ -26,7 +27,6 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
   const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
   const activeToolId = useEditorStore((s) => s.activeToolId);
   const toolParamsById = useEditorStore((s) => s.toolParamsById);
-  // Subscribe to brushRenderTick so B&W mask thumbnails refresh immediately after strokes
   useEditorStore((s) => s.brushRenderTick);
 
   const setActiveTool = useEditorStore((s) => s.setActiveTool);
@@ -52,10 +52,10 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
   const layerMaskRuntime = layer.layerMask ? masks.get(layer.layerMask.maskId) : undefined;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {/* 1. Compact Brush Settings & Ruby Overlay Toggle */}
-      <div className="panel-section">
-        <div className="section-header" style={{ marginBottom: 8 }}>
+    <div className="inspector-block-list">
+      {/* 1. Brush Settings & Ruby Overlay */}
+      <div className="figma-section">
+        <div className="figma-section-title-row">
           <span>Mask Brush (B)</span>
           <div style={{ display: 'flex', gap: 4 }}>
             <button
@@ -65,7 +65,7 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
               onClick={toggleMaskOverlay}
             >
               <Eye size={12} />
-              <span>Overlay</span>
+              <span>Ruby</span>
             </button>
             {activeToolId !== 'mask-brush' && (
               <button
@@ -74,14 +74,13 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
                 onClick={() => setActiveTool('mask-brush')}
               >
                 <Paintbrush size={12} />
-                <span>Brush</span>
+                <span>Activate</span>
               </button>
             )}
           </div>
         </div>
 
-        {/* Fast Paint / Erase Segmented Toggle */}
-        <div className="seg-pill-bar" style={{ marginBottom: 8 }}>
+        <div className="seg-pill-bar" style={{ marginBottom: 10 }}>
           <button
             type="button"
             className={`seg-pill ${brushParams.brushMode !== 'erase' ? 'active' : ''}`}
@@ -116,17 +115,17 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
         )}
       </div>
 
-      {/* 2. Photoshop-Style Layer Cut / Blend Transparency Mask */}
-      <div className="panel-section">
-        <div className="section-header" style={{ marginBottom: 6 }}>
-          <span>Photoshop Layer Blend Mask</span>
+      {/* 2. Photoshop Layer Blend / Transparency Mask */}
+      <div className="figma-section">
+        <div className="figma-section-title-row">
+          <span>Layer Cut / Blend Mask</span>
         </div>
 
         {!layer.layerMask ? (
           <div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.4 }}>
-              Non-destructively brush away or feather parts of this photo scrap using Chalk, Watercolor, or Soft Airbrush.
-            </div>
+            <p className="figma-helper-text">
+              Non-destructively brush away or soften parts of this photo scrap with Chalk, Watercolor, or Soft Airbrush.
+            </p>
             <button
               type="button"
               className="btn btn-sm"
@@ -203,28 +202,24 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
             </div>
 
             {activeMaskTarget.kind === 'layer-mask' && (
-              <div style={{ marginTop: 8 }}>
-                <div className="control-row compact">
-                  <div className="control-label-line">
-                    <span>Mask Feather</span>
-                    <span className="control-val">{layer.layerMask.feather}px</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={25}
-                    step={1}
-                    value={layer.layerMask.feather}
-                    onChange={(e) =>
-                      updateLayerTransparencyMaskProps(
-                        layer.id,
-                        { feather: Number(e.target.value) },
-                        `lmFeather:${layer.id}`
-                      )
-                    }
-                  />
-                </div>
-                <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+              <div style={{ marginTop: 10 }}>
+                <StudioSlider
+                  label="Mask Feather"
+                  value={layer.layerMask.feather}
+                  min={0}
+                  max={25}
+                  step={1}
+                  defaultValue={0}
+                  unit="px"
+                  onChange={(v) =>
+                    updateLayerTransparencyMaskProps(
+                      layer.id,
+                      { feather: v },
+                      `lmFeather:${layer.id}`
+                    )
+                  }
+                />
+                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                   <button
                     type="button"
                     className="mini-chip"
@@ -246,10 +241,10 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
         )}
       </div>
 
-      {/* 3. Stackable Local Adjustment Masks (Lightroom Masking / Clipped Adjustment Layers) */}
-      <div className="panel-section">
-        <div className="section-header" style={{ marginBottom: 8 }}>
-          <span>Adjustment Masks ({adjMasks.length})</span>
+      {/* 3. Stackable Local Adjustment Masks */}
+      <div className="figma-section">
+        <div className="figma-section-title-row">
+          <span>Local Adjustment Masks ({adjMasks.length})</span>
           <button
             type="button"
             className="btn btn-sm btn-primary"
@@ -261,11 +256,11 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
         </div>
 
         {adjMasks.length === 0 ? (
-          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
-            Add an Adjustment Mask to brush onto specific areas (like skies, faces, or shadows) and apply selective Curves, Tone, HSL, Color Grading, or Dehaze.
-          </div>
+          <p className="figma-helper-text" style={{ marginBottom: 0 }}>
+            Create named brush masks to apply selective Curves, Tone, HSL, Color Grading, or Dehaze to specific regions.
+          </p>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {adjMasks.map((am) => {
               const mr = masks.get(am.maskId);
               const isSelected =
@@ -306,8 +301,7 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
                         {hasEdits && <span className="mod-dot" />}
                       </div>
                       <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                        {hasEdits ? 'Active adjustments' : 'Brush mask, then adjust'} ·{' '}
-                        {Math.round(am.opacity * 100)}%
+                        {hasEdits ? 'Edited' : 'Paint region'} · {Math.round(am.opacity * 100)}%
                       </div>
                     </div>
 
@@ -355,62 +349,48 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        style={{ width: '100%', marginBottom: 8 }}
+                        style={{ width: '100%', marginBottom: 10 }}
                         onClick={() => setInspectorTab('develop')}
                       >
                         <Sliders size={13} />
-                        <span>Edit Tone, Curves & Color for "{am.name}" →</span>
+                        <span>Adjust Tone, Curves & Color →</span>
                       </button>
 
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                        <div className="control-row compact">
-                          <div className="control-label-line">
-                            <span>Strength</span>
-                            <span className="control-val">
-                              {Math.round(am.opacity * 100)}%
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={1}
-                            step={0.02}
-                            value={am.opacity}
-                            onChange={(e) =>
-                              updateAdjustmentMaskProps(
-                                layer.id,
-                                am.id,
-                                { opacity: Number(e.target.value) },
-                                `amOp:${am.id}`
-                              )
-                            }
-                          />
-                        </div>
+                      <StudioSlider
+                        label="Mask Strength"
+                        value={Math.round(am.opacity * 100)}
+                        min={0}
+                        max={100}
+                        defaultValue={100}
+                        unit="%"
+                        onChange={(v) =>
+                          updateAdjustmentMaskProps(
+                            layer.id,
+                            am.id,
+                            { opacity: v / 100 },
+                            `amOp:${am.id}`
+                          )
+                        }
+                      />
 
-                        <div className="control-row compact">
-                          <div className="control-label-line">
-                            <span>Feather</span>
-                            <span className="control-val">{am.feather}px</span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={25}
-                            step={1}
-                            value={am.feather}
-                            onChange={(e) =>
-                              updateAdjustmentMaskProps(
-                                layer.id,
-                                am.id,
-                                { feather: Number(e.target.value) },
-                                `amFeat:${am.id}`
-                              )
-                            }
-                          />
-                        </div>
-                      </div>
+                      <StudioSlider
+                        label="Mask Feather"
+                        value={am.feather}
+                        min={0}
+                        max={25}
+                        defaultValue={0}
+                        unit="px"
+                        onChange={(v) =>
+                          updateAdjustmentMaskProps(
+                            layer.id,
+                            am.id,
+                            { feather: v },
+                            `amFeat:${am.id}`
+                          )
+                        }
+                      />
 
-                      <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                         <button
                           type="button"
                           className="mini-chip"

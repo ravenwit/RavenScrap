@@ -1,7 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { toolRegistry } from '@core/registries/registry';
 import { TopBar } from '@ui/toolbar/TopBar';
-import { ToolRail } from '@ui/toolbar/ToolRail';
 import { CanvasWorkspace } from '@ui/canvas/CanvasWorkspace';
 import { InspectorPanel } from '@ui/panels/InspectorPanel';
 import { LayersPanel } from '@ui/panels/LayersPanel';
@@ -9,13 +8,20 @@ import { ExportModal } from '@ui/modals/ExportModal';
 import { useEditorStore } from '@ui/store/useEditorStore';
 
 export const EditorShell: React.FC = () => {
-  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isLeftOpen, setIsLeftOpen] = useState(true);
+  const [isRightOpen, setIsRightOpen] = useState(true);
+  const [inspectorWidth, setInspectorWidth] = useState(340);
+  const resizingRef = useRef(false);
 
   const initWorkspace = useEditorStore((s) => s.initWorkspace);
   const toasts = useEditorStore((s) => s.toasts);
 
   useEffect(() => {
     initWorkspace();
+    // On narrow tablet screens (< 960px), start with sidebars collapsed so canvas fills view
+    if (typeof window !== 'undefined' && window.innerWidth < 960) {
+      setIsLeftOpen(false);
+    }
   }, [initWorkspace]);
 
   // Global Studio Keyboard Shortcuts
@@ -33,6 +39,15 @@ export const EditorShell: React.FC = () => {
 
       const state = useEditorStore.getState();
       const isMod = e.metaKey || e.ctrlKey;
+
+      // Figma-style Cmd/Ctrl + \ toggles sidebars for distraction-free canvas
+      if (isMod && e.key === '\\') {
+        e.preventDefault();
+        const next = !(isLeftOpen || isRightOpen);
+        setIsLeftOpen(next);
+        setIsRightOpen(next);
+        return;
+      }
 
       if (isMod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -102,23 +117,60 @@ export const EditorShell: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [isLeftOpen, isRightOpen]);
+
+  // Drag-to-resize right inspector handle (290px .. 480px)
+  const startResizeInspector = (e: React.PointerEvent) => {
+    e.preventDefault();
+    resizingRef.current = true;
+    const onMove = (ev: PointerEvent) => {
+      if (!resizingRef.current) return;
+      const desired = window.innerWidth - ev.clientX;
+      setInspectorWidth(Math.min(480, Math.max(296, desired)));
+    };
+    const onUp = () => {
+      resizingRef.current = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   return (
     <div className="studio-shell">
       <TopBar
-        isSidebarOpen={isSidebarOpen}
-        onToggleSidebar={() => setIsSidebarOpen((o) => !o)}
+        isLeftOpen={isLeftOpen}
+        isRightOpen={isRightOpen}
+        onToggleLeft={() => setIsLeftOpen((o) => !o)}
+        onToggleRight={() => setIsRightOpen((o) => !o)}
       />
 
       <div className="studio-body">
-        <ToolRail />
+        {/* Figma Left Sidebar: Full-Height Layers & Scraps */}
+        {isLeftOpen && (
+          <aside className="left-sidebar">
+            <LayersPanel />
+          </aside>
+        )}
+
+        {/* Center Infinite Canvas + Floating Bottom Figma Dock */}
         <CanvasWorkspace />
 
-        <aside className={`right-sidebar ${isSidebarOpen ? 'open' : ''}`}>
-          <InspectorPanel />
-          <LayersPanel />
-        </aside>
+        {/* Figma Right Sidebar: Full-Height Resizable Properties & Develop Inspector */}
+        {isRightOpen && (
+          <aside
+            className="right-sidebar"
+            style={{ width: `${inspectorWidth}px` }}
+          >
+            <div
+              className="sidebar-resize-handle"
+              title="Drag to widen or narrow Inspector"
+              onPointerDown={startResizeInspector}
+            />
+            <InspectorPanel />
+          </aside>
+        )}
       </div>
 
       <ExportModal />

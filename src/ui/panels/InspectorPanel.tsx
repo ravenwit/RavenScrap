@@ -3,6 +3,8 @@ import {
   ChevronDown,
   ChevronRight,
   Dices,
+  FlipHorizontal2,
+  FlipVertical2,
   Layers,
   Paintbrush,
   RotateCcw,
@@ -37,6 +39,7 @@ import {
 } from '@ui/components/HslGradingPanel';
 import { MaskingPanel } from '@ui/components/MaskingPanel';
 import { SchemaParamControls } from '@ui/components/SchemaParamControls';
+import { StudioSlider } from '@ui/components/StudioSlider';
 import { useEditorStore } from '@ui/store/useEditorStore';
 
 const BLEND_MODES: { label: string; value: BlendMode }[] = [
@@ -62,7 +65,7 @@ const CANVAS_PRESETS: { label: string; w: number; h: number }[] = [
   { label: 'Widescreen 16:9 (2560×1440)', w: 2560, h: 1440 },
 ];
 
-interface AccordionSectionProps {
+interface CollapsibleCardProps {
   title: string;
   isOpen: boolean;
   isModified?: boolean;
@@ -71,7 +74,10 @@ interface AccordionSectionProps {
   children: React.ReactNode;
 }
 
-const AccordionSection: React.FC<AccordionSectionProps> = ({
+/**
+ * Pure block collapsible section — zero overflow:hidden or flex-shrink clipping!
+ */
+const CollapsibleCard: React.FC<CollapsibleCardProps> = ({
   title,
   isOpen,
   isModified,
@@ -79,9 +85,9 @@ const AccordionSection: React.FC<AccordionSectionProps> = ({
   onReset,
   children,
 }) => (
-  <div className="panel-section accordion-card">
-    <div className="accordion-header" onClick={onToggle}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+  <section className={`figma-collapsible ${isOpen ? 'open' : 'closed'}`}>
+    <div className="figma-collapsible-header" onClick={onToggle}>
+      <div className="figma-collapsible-title">
         {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <span>{title}</span>
         {isModified && <span className="mod-dot" />}
@@ -100,8 +106,8 @@ const AccordionSection: React.FC<AccordionSectionProps> = ({
         </button>
       )}
     </div>
-    {isOpen && <div className="accordion-body">{children}</div>}
-  </div>
+    {isOpen && <div className="figma-collapsible-body">{children}</div>}
+  </section>
 );
 
 export const InspectorPanel: React.FC = () => {
@@ -118,6 +124,8 @@ export const InspectorPanel: React.FC = () => {
   const setActiveMaskTarget = useEditorStore((s) => s.setActiveMaskTarget);
   const setActiveTool = useEditorStore((s) => s.setActiveTool);
   const setToolParam = useEditorStore((s) => s.setToolParam);
+  const updateLayerTransform = useEditorStore((s) => s.updateLayerTransform);
+  const flipSelectedLayers = useEditorStore((s) => s.flipSelectedLayers);
   const setLayerEdgeStyle = useEditorStore((s) => s.setLayerEdgeStyle);
   const setLayerEdgeParam = useEditorStore((s) => s.setLayerEdgeParam);
   const rerollLayerEdgeSeed = useEditorStore((s) => s.rerollLayerEdgeSeed);
@@ -132,18 +140,31 @@ export const InspectorPanel: React.FC = () => {
   const setCanvasBackgroundPlugin = useEditorStore((s) => s.setCanvasBackgroundPlugin);
   const setCanvasBackgroundParam = useEditorStore((s) => s.setCanvasBackgroundParam);
 
-  // Collapsible Develop sections (Tone & Curves open by default; Color & Detail 1 click away)
+  // All 6 Develop modules open cleanly and scroll naturally; user can collapse/expand freely
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     tone: true,
     curves: true,
-    hsl: false,
-    grading: false,
+    hsl: true,
+    grading: true,
     details: true,
-    grain: false,
+    grain: true,
   });
 
   const toggleSection = (key: string) =>
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const allExpanded = Object.values(openSections).every(Boolean);
+  const toggleExpandAll = () => {
+    const next = !allExpanded;
+    setOpenSections({
+      tone: next,
+      curves: next,
+      hsl: next,
+      grading: next,
+      details: next,
+      grain: next,
+    });
+  };
 
   const activeTool = toolRegistry.get(activeToolId);
   const selectedLayer =
@@ -151,7 +172,6 @@ export const InspectorPanel: React.FC = () => {
       ? doc.layers.find((l) => l.id === selectedLayerIds[selectedLayerIds.length - 1])
       : undefined;
 
-  // Determine whether Develop controls target Whole Piece or an active Local Adjustment Mask
   const activeAdjustmentMask =
     selectedLayer && activeMaskTarget.kind === 'adjustment-mask'
       ? (selectedLayer.adjustmentMasks ?? []).find((m) => m.id === activeMaskTarget.id)
@@ -163,7 +183,6 @@ export const InspectorPanel: React.FC = () => {
     return normalizeColorAdjustments(selectedLayer.appearance.color);
   }, [selectedLayer, activeAdjustmentMask]);
 
-  // Live histogram computed from cached fragment preview (or source thumbnail fallback)
   const histogram = useMemo(() => {
     if (!selectedLayer || inspectorTab !== 'develop' || !openSections.curves) return null;
     const cached = fragmentCache.getCachedBitmap(selectedLayer.id);
@@ -226,7 +245,7 @@ export const InspectorPanel: React.FC = () => {
     Math.abs(dev.details.dehaze) >= 0.5;
   const isGrainModified = dev.details.grain.amount >= 0.5;
 
-  const renderToneSlider = (
+  const renderDevelopSlider = (
     field: keyof Pick<
       ColorAdjustments,
       | 'temperature'
@@ -243,687 +262,798 @@ export const InspectorPanel: React.FC = () => {
     label: string,
     min: number,
     max: number,
-    step: number,
-    formatVal?: (v: number) => string
+    step = 1,
+    formatValue?: (v: number) => string,
+    trackGradient?: string
   ) => {
     if (!selectedLayer) return null;
-    const val = dev[field];
     return (
-      <div className="control-row compact" key={field}>
-        <div
-          className="control-label-line"
-          onDoubleClick={() =>
-            updateActiveDevelop(
-              selectedLayer.id,
-              (prev) => ({ ...prev, [field]: 0 }),
-              `Reset ${label}`
-            )
-          }
-          title="Double-click label to reset to 0"
-        >
-          <span>{label}</span>
-          <span className="control-val">
-            {formatVal ? formatVal(val) : val > 0 ? `+${val}` : val}
-          </span>
-        </div>
-        <input
-          type="range"
-          min={min}
-          max={max}
-          step={step}
-          value={val}
-          onChange={(e) =>
-            updateActiveDevelop(
-              selectedLayer.id,
-              (prev) => ({ ...prev, [field]: Number(e.target.value) }),
-              `Adjust ${label}`,
-              `dev:${selectedLayer.id}:${field}`
-            )
-          }
-        />
-      </div>
+      <StudioSlider
+        key={field}
+        label={label}
+        value={dev[field]}
+        min={min}
+        max={max}
+        step={step}
+        defaultValue={0}
+        formatValue={formatValue}
+        trackGradient={trackGradient}
+        onChange={(v) =>
+          updateActiveDevelop(
+            selectedLayer.id,
+            (prev) => ({ ...prev, [field]: v }),
+            `Adjust ${label}`,
+            `dev:${selectedLayer.id}:${field}`
+          )
+        }
+        onReset={() =>
+          updateActiveDevelop(
+            selectedLayer.id,
+            (prev) => ({ ...prev, [field]: 0 }),
+            `Reset ${label}`
+          )
+        }
+      />
     );
   };
 
   return (
-    <div className="inspector-scroll">
-      {/* Active Tool Quick Bar (shown for Cutting/Ripping tools; Brush options live cleanly inside Masks tab) */}
-      {activeTool && activeTool.id !== 'mask-brush' && activeTool.paramsSchema.length > 0 && (
-        <div className="panel-section">
-          <div className="section-header" style={{ marginBottom: 6 }}>
-            <span>Tool · {activeTool.name}</span>
+    <div className="figma-inspector-root">
+      {/* STICKY HEADER: Selection Info & Mode Switcher (Never scrolls out of view!) */}
+      <div className="inspector-sticky-header">
+        {selectedLayer ? (
+          <>
+            <div className="inspector-piece-bar">
+              <input
+                className="inspector-piece-name"
+                value={selectedLayer.name}
+                aria-label="Selected Scrap Name"
+                onChange={(e) => renameLayer(selectedLayer.id, e.target.value)}
+              />
+              <button
+                type="button"
+                className="icon-toggle"
+                title="Flip Horizontal"
+                onClick={() => flipSelectedLayers('x')}
+              >
+                <FlipHorizontal2 size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                title="Flip Vertical"
+                onClick={() => flipSelectedLayers('y')}
+              >
+                <FlipVertical2 size={14} />
+              </button>
+            </div>
+
+            {/* Figma-Style Compact Transform Metrics Grid */}
+            <div className="figma-metrics-grid">
+              <label className="metric-box" title="X Position">
+                <span className="metric-tag">X</span>
+                <input
+                  type="number"
+                  value={Math.round(selectedLayer.transform.x)}
+                  onChange={(e) =>
+                    updateLayerTransform(selectedLayer.id, (t) => ({
+                      ...t,
+                      x: Number(e.target.value) || 0,
+                    }))
+                  }
+                />
+              </label>
+              <label className="metric-box" title="Y Position">
+                <span className="metric-tag">Y</span>
+                <input
+                  type="number"
+                  value={Math.round(selectedLayer.transform.y)}
+                  onChange={(e) =>
+                    updateLayerTransform(selectedLayer.id, (t) => ({
+                      ...t,
+                      y: Number(e.target.value) || 0,
+                    }))
+                  }
+                />
+              </label>
+              <label className="metric-box" title="Uniform Scale (%)">
+                <span className="metric-tag">S</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={1000}
+                  value={Math.round(selectedLayer.transform.scaleX * 100)}
+                  onChange={(e) => {
+                    const s = Math.max(0.05, (Number(e.target.value) || 100) / 100);
+                    updateLayerTransform(selectedLayer.id, (t) => ({
+                      ...t,
+                      scaleX: s,
+                      scaleY: s,
+                    }));
+                  }}
+                />
+              </label>
+              <label className="metric-box" title="Rotation Angle (degrees)">
+                <span className="metric-tag">∠</span>
+                <input
+                  type="number"
+                  value={Math.round((selectedLayer.transform.rotation * 180) / Math.PI)}
+                  onChange={(e) => {
+                    const rad = ((Number(e.target.value) || 0) * Math.PI) / 180;
+                    updateLayerTransform(selectedLayer.id, (t) => ({
+                      ...t,
+                      rotation: rad,
+                    }));
+                  }}
+                />
+              </label>
+            </div>
+
+            {/* 3 Segmented Mode Tabs */}
+            <div className="inspector-tabs">
+              <button
+                type="button"
+                className={`inspector-tab ${inspectorTab === 'craft' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('craft')}
+              >
+                <Scissors size={13} />
+                <span>Craft</span>
+              </button>
+              <button
+                type="button"
+                className={`inspector-tab ${inspectorTab === 'develop' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('develop')}
+              >
+                <Sliders size={13} />
+                <span>Develop</span>
+                {(isToneModified ||
+                  isCurvesModified ||
+                  isHslModified ||
+                  isGradingModified ||
+                  isDetailsModified ||
+                  isGrainModified) && <span className="mod-dot" />}
+              </button>
+              <button
+                type="button"
+                className={`inspector-tab ${inspectorTab === 'masks' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('masks')}
+              >
+                <Layers size={13} />
+                <span>Masks{maskCount > 0 ? ` (${maskCount})` : ''}</span>
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="sidebar-panel-header" style={{ padding: 0, border: 'none' }}>
+            <span>Page & Artboard Properties</span>
           </div>
-          <SchemaParamControls
-            schema={activeTool.paramsSchema}
-            values={toolParamsById[activeTool.id] ?? {}}
-            coalescePrefix={`tool:${activeTool.id}`}
-            onChange={(key, val) => setToolParam(activeTool.id, key, val)}
-          />
-        </div>
-      )}
+        )}
+      </div>
 
-      {selectedLayer ? (
-        <>
-          {/* Compact 3-Mode Studio Segmented Tabs */}
-          <div className="inspector-tabs">
-            <button
-              type="button"
-              className={`inspector-tab ${inspectorTab === 'craft' ? 'active' : ''}`}
-              onClick={() => setInspectorTab('craft')}
-            >
-              <Scissors size={13} />
-              <span>Craft</span>
-            </button>
-            <button
-              type="button"
-              className={`inspector-tab ${inspectorTab === 'develop' ? 'active' : ''}`}
-              onClick={() => setInspectorTab('develop')}
-            >
-              <Sliders size={13} />
-              <span>Develop</span>
-              {(isToneModified ||
-                isCurvesModified ||
-                isHslModified ||
-                isGradingModified ||
-                isDetailsModified ||
-                isGrainModified) && <span className="mod-dot" />}
-            </button>
-            <button
-              type="button"
-              className={`inspector-tab ${inspectorTab === 'masks' ? 'active' : ''}`}
-              onClick={() => setInspectorTab('masks')}
-            >
-              <Layers size={13} />
-              <span>Masks{maskCount > 0 ? ` (${maskCount})` : ''}</span>
-            </button>
-          </div>
-
-          {/* TAB 1: CRAFT & EDGE */}
-          {inspectorTab === 'craft' && (
-            <>
-              <div className="panel-section">
-                <div className="section-header">
-                  <span>Craft Edge Style</span>
-                  <button
-                    className="btn btn-sm"
-                    title="Generate a new random paper-tear variation"
-                    onClick={() => rerollLayerEdgeSeed(selectedLayer.id)}
-                  >
-                    <Dices size={13} />
-                    <span>Re-roll</span>
-                  </button>
+      {/* SCROLLABLE BODY: Pure block scroll container (display: block + overflow-y: auto) */}
+      <div className="inspector-scroll-viewport">
+        <div className="inspector-block-list">
+          {/* Active Tool Options (when using Rip / Freehand / Shape tools) */}
+          {activeTool &&
+            activeTool.id !== 'mask-brush' &&
+            activeTool.paramsSchema.length > 0 && (
+              <div className="figma-section">
+                <div className="figma-section-title-row">
+                  <span>Tool · {activeTool.name}</span>
                 </div>
-
-                <div className="control-row" style={{ marginBottom: 10 }}>
-                  <input
-                    className="studio-input"
-                    value={selectedLayer.name}
-                    aria-label="Piece Name"
-                    onChange={(e) => renameLayer(selectedLayer.id, e.target.value)}
-                  />
-                </div>
-
-                <div className="edge-style-grid">
-                  {edgeStyles.map((style) => (
-                    <button
-                      key={style.id}
-                      className={`edge-chip ${
-                        selectedLayer.edgeStyle.styleId === style.id ? 'active' : ''
-                      }`}
-                      title={style.description}
-                      onClick={() => setLayerEdgeStyle(selectedLayer.id, style.id)}
-                    >
-                      {style.name}
-                    </button>
-                  ))}
-                </div>
-
-                {activeEdgePlugin && (
-                  <SchemaParamControls
-                    schema={activeEdgePlugin.paramsSchema}
-                    values={selectedLayer.edgeStyle.params}
-                    coalescePrefix={`edge:${selectedLayer.id}`}
-                    onChange={(key, val, cKey) =>
-                      setLayerEdgeParam(selectedLayer.id, key, val, cKey)
-                    }
-                  />
-                )}
+                <SchemaParamControls
+                  schema={activeTool.paramsSchema}
+                  values={toolParamsById[activeTool.id] ?? {}}
+                  coalescePrefix={`tool:${activeTool.id}`}
+                  onChange={(key, val) => setToolParam(activeTool.id, key, val)}
+                />
               </div>
+            )}
 
-              <div className="panel-section">
-                <div className="section-header">
-                  <span>Paper Depth & Blend</span>
-                </div>
+          {selectedLayer ? (
+            <>
+              {/* TAB 1: CRAFT & EDGE */}
+              {inspectorTab === 'craft' && (
+                <>
+                  <div className="figma-section">
+                    <div className="figma-section-title-row">
+                      <span>Craft Edge Style</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="Generate a new random paper-tear variation"
+                        onClick={() => rerollLayerEdgeSeed(selectedLayer.id)}
+                      >
+                        <Dices size={13} />
+                        <span>Re-roll</span>
+                      </button>
+                    </div>
 
-                <div className="control-row compact">
-                  <div className="control-label-line">
-                    <span>Blend Mode</span>
-                  </div>
-                  <select
-                    value={selectedLayer.appearance.blendMode}
-                    onChange={(e) =>
-                      setLayerBlendMode(selectedLayer.id, e.target.value as BlendMode)
-                    }
-                  >
-                    {BLEND_MODES.map((bm) => (
-                      <option key={bm.value} value={bm.value}>
-                        {bm.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                    <div className="edge-style-grid">
+                      {edgeStyles.map((style) => (
+                        <button
+                          key={style.id}
+                          type="button"
+                          className={`edge-chip ${
+                            selectedLayer.edgeStyle.styleId === style.id
+                              ? 'active'
+                              : ''
+                          }`}
+                          title={style.description}
+                          onClick={() =>
+                            setLayerEdgeStyle(selectedLayer.id, style.id)
+                          }
+                        >
+                          {style.name}
+                        </button>
+                      ))}
+                    </div>
 
-                <div className="control-row compact">
-                  <div className="control-label-line">
-                    <span>Opacity</span>
-                    <span className="control-val">
-                      {Math.round(selectedLayer.appearance.opacity * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.05}
-                    max={1}
-                    step={0.01}
-                    value={selectedLayer.appearance.opacity}
-                    onChange={(e) =>
-                      setLayerOpacity(
-                        selectedLayer.id,
-                        Number(e.target.value),
-                        `opacity:${selectedLayer.id}`
-                      )
-                    }
-                  />
-                </div>
-
-                <div className="control-row compact">
-                  <div className="control-label-line">
-                    <span>Paper Surface Grain</span>
-                    <span className="control-val">
-                      {Math.round(selectedLayer.appearance.paperGrain * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={0.8}
-                    step={0.02}
-                    value={selectedLayer.appearance.paperGrain}
-                    onChange={(e) =>
-                      setLayerPaperGrain(
-                        selectedLayer.id,
-                        Number(e.target.value),
-                        `grain:${selectedLayer.id}`
-                      )
-                    }
-                  />
-                </div>
-
-                <div className="control-row compact">
-                  <label className="inline-toggle">
-                    <span className="control-label-line">Elevation Drop Shadow</span>
-                    <input
-                      type="checkbox"
-                      checked={selectedLayer.appearance.shadow.enabled}
-                      onChange={(e) =>
-                        setLayerShadow(selectedLayer.id, { enabled: e.target.checked })
-                      }
-                    />
-                  </label>
-                </div>
-
-                {selectedLayer.appearance.shadow.enabled && (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                    <div className="control-row compact">
-                      <div className="control-label-line">
-                        <span>Softness</span>
-                        <span className="control-val">
-                          {selectedLayer.appearance.shadow.blur}px
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={48}
-                        step={1}
-                        value={selectedLayer.appearance.shadow.blur}
-                        onChange={(e) =>
-                          setLayerShadow(
-                            selectedLayer.id,
-                            { blur: Number(e.target.value) },
-                            `shBlur:${selectedLayer.id}`
-                          )
+                    {activeEdgePlugin && (
+                      <SchemaParamControls
+                        schema={activeEdgePlugin.paramsSchema}
+                        values={selectedLayer.edgeStyle.params}
+                        coalescePrefix={`edge:${selectedLayer.id}`}
+                        onChange={(key, val, cKey) =>
+                          setLayerEdgeParam(selectedLayer.id, key, val, cKey)
                         }
                       />
+                    )}
+                  </div>
+
+                  <div className="figma-section">
+                    <div className="figma-section-title-row">
+                      <span>Layer Blending & Paper Depth</span>
                     </div>
-                    <div className="control-row compact">
-                      <div className="control-label-line">
-                        <span>Paper Lift</span>
-                        <span className="control-val">
-                          {selectedLayer.appearance.shadow.offsetY}px
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={32}
-                        step={1}
-                        value={selectedLayer.appearance.shadow.offsetY}
-                        onChange={(e) => {
-                          const d = Number(e.target.value);
-                          setLayerShadow(
+
+                    <div className="figma-select-group">
+                      <span className="figma-field-label">Blend Mode</span>
+                      <select
+                        className="figma-select"
+                        value={selectedLayer.appearance.blendMode}
+                        onChange={(e) =>
+                          setLayerBlendMode(
                             selectedLayer.id,
-                            { offsetY: d, offsetX: Math.round(d * 0.5) },
-                            `shLift:${selectedLayer.id}`
-                          );
-                        }}
-                      />
+                            e.target.value as BlendMode
+                          )
+                        }
+                      >
+                        {BLEND_MODES.map((bm) => (
+                          <option key={bm.value} value={bm.value}>
+                            {bm.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <StudioSlider
+                      label="Layer Opacity"
+                      value={Math.round(selectedLayer.appearance.opacity * 100)}
+                      min={5}
+                      max={100}
+                      defaultValue={100}
+                      unit="%"
+                      onChange={(v) =>
+                        setLayerOpacity(
+                          selectedLayer.id,
+                          v / 100,
+                          `opacity:${selectedLayer.id}`
+                        )
+                      }
+                    />
+
+                    <StudioSlider
+                      label="Paper Surface Grain"
+                      value={Math.round(selectedLayer.appearance.paperGrain * 100)}
+                      min={0}
+                      max={80}
+                      defaultValue={14}
+                      unit="%"
+                      onChange={(v) =>
+                        setLayerPaperGrain(
+                          selectedLayer.id,
+                          v / 100,
+                          `grain:${selectedLayer.id}`
+                        )
+                      }
+                    />
+
+                    <div className="figma-field-row" style={{ marginTop: 6 }}>
+                      <span className="figma-field-label">
+                        Elevation Drop Shadow
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={selectedLayer.appearance.shadow.enabled}
+                        className={`figma-switch ${
+                          selectedLayer.appearance.shadow.enabled ? 'on' : ''
+                        }`}
+                        onClick={() =>
+                          setLayerShadow(selectedLayer.id, {
+                            enabled: !selectedLayer.appearance.shadow.enabled,
+                          })
+                        }
+                      >
+                        <span className="figma-switch-thumb" />
+                      </button>
+                    </div>
+
+                    {selectedLayer.appearance.shadow.enabled && (
+                      <div style={{ marginTop: 8 }}>
+                        <StudioSlider
+                          label="Shadow Softness"
+                          value={selectedLayer.appearance.shadow.blur}
+                          min={0}
+                          max={48}
+                          defaultValue={14}
+                          unit="px"
+                          onChange={(v) =>
+                            setLayerShadow(
+                              selectedLayer.id,
+                              { blur: v },
+                              `shBlur:${selectedLayer.id}`
+                            )
+                          }
+                        />
+                        <StudioSlider
+                          label="Paper Lift Distance"
+                          value={selectedLayer.appearance.shadow.offsetY}
+                          min={0}
+                          max={32}
+                          defaultValue={6}
+                          unit="px"
+                          onChange={(v) =>
+                            setLayerShadow(
+                              selectedLayer.id,
+                              { offsetY: v, offsetX: Math.round(v * 0.5) },
+                              `shLift:${selectedLayer.id}`
+                            )
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* TAB 2: DEVELOP (LIGHTROOM SUITE) */}
+              {inspectorTab === 'develop' && (
+                <>
+                  <div
+                    className={`develop-scope-banner ${
+                      activeAdjustmentMask ? 'masked' : ''
+                    }`}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: 11.5, fontWeight: 700 }}>
+                        {activeAdjustmentMask
+                          ? `Mask: ${activeAdjustmentMask.name}`
+                          : 'Target: Whole Scrap'}
+                      </div>
+                      <div style={{ fontSize: 10.5, opacity: 0.78 }}>
+                        {activeAdjustmentMask
+                          ? 'Selective edits inside brushed mask'
+                          : 'Global color & detail across piece'}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {activeAdjustmentMask ? (
+                        <>
+                          <button
+                            type="button"
+                            className="mini-chip"
+                            title="Paint this mask"
+                            onClick={() => setActiveTool('mask-brush')}
+                          >
+                            <Paintbrush size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-chip"
+                            onClick={() =>
+                              setActiveMaskTarget({ kind: 'global' })
+                            }
+                          >
+                            Global
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="mini-chip"
+                          onClick={() => setInspectorTab('masks')}
+                        >
+                          + Mask
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="mini-chip"
+                        title={
+                          allExpanded
+                            ? 'Collapse all Develop sections'
+                            : 'Expand all Develop sections'
+                        }
+                        onClick={toggleExpandAll}
+                      >
+                        {allExpanded ? 'Collapse' : 'Expand All'}
+                      </button>
                     </div>
                   </div>
-                )}
-              </div>
-            </>
-          )}
 
-          {/* TAB 2: FULL LIGHTROOM DEVELOP SUITE (Scoped to Global Piece OR Active Adjustment Mask!) */}
-          {inspectorTab === 'develop' && (
-            <>
-              {/* Scope Banner */}
-              <div
-                className={`develop-scope-banner ${
-                  activeAdjustmentMask ? 'masked' : ''
-                }`}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 700 }}>
-                    {activeAdjustmentMask
-                      ? `Mask: ${activeAdjustmentMask.name}`
-                      : 'Target: Whole Scrap'}
-                  </div>
-                  <div style={{ fontSize: 10.5, opacity: 0.78 }}>
-                    {activeAdjustmentMask
-                      ? 'Edits apply only inside painted brush mask'
-                      : 'Global color & detail across entire piece'}
-                  </div>
-                </div>
-                {activeAdjustmentMask ? (
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <button
-                      type="button"
-                      className="mini-chip"
-                      title="Paint this mask"
-                      onClick={() => setActiveTool('mask-brush')}
-                    >
-                      <Paintbrush size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="mini-chip"
-                      onClick={() => setActiveMaskTarget({ kind: 'global' })}
-                    >
-                      Global
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="mini-chip"
-                    onClick={() => setInspectorTab('masks')}
-                  >
-                    + Mask
-                  </button>
-                )}
-              </div>
-
-              {/* A. Basic Tone & White Balance */}
-              <AccordionSection
-                title="Basic Tone & WB"
-                isOpen={openSections.tone}
-                isModified={isToneModified}
-                onToggle={() => toggleSection('tone')}
-                onReset={() =>
-                  updateActiveDevelop(
-                    selectedLayer.id,
-                    (prev) => ({
-                      ...prev,
-                      preset: 'none',
-                      temperature: 0,
-                      tint: 0,
-                      exposure: 0,
-                      brightness: 0,
-                      contrast: 0,
-                      highlights: 0,
-                      shadows: 0,
-                      whites: 0,
-                      blacks: 0,
-                      vibrance: 0,
-                      saturation: 0,
-                    }),
-                    'Reset Basic Tone'
-                  )
-                }
-              >
-                <div className="control-row compact" style={{ marginBottom: 8 }}>
-                  <div className="control-label-line">
-                    <span>Creative Profile</span>
-                  </div>
-                  <select
-                    value={dev.preset}
-                    onChange={(e) =>
+                  {/* 1. Basic Tone & WB */}
+                  <CollapsibleCard
+                    title="Basic Tone & WB"
+                    isOpen={openSections.tone}
+                    isModified={isToneModified}
+                    onToggle={() => toggleSection('tone')}
+                    onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
                         (prev) => ({
                           ...prev,
-                          preset: e.target.value as ColorAdjustments['preset'],
+                          preset: 'none',
+                          temperature: 0,
+                          tint: 0,
+                          exposure: 0,
+                          brightness: 0,
+                          contrast: 0,
+                          highlights: 0,
+                          shadows: 0,
+                          whites: 0,
+                          blacks: 0,
+                          vibrance: 0,
+                          saturation: 0,
                         }),
-                        'Change Creative Profile'
+                        'Reset Basic Tone'
                       )
                     }
                   >
-                    {filterPresets.map((fp) => (
-                      <option key={fp.id} value={fp.id}>
-                        {fp.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="sub-divider">White Balance</div>
-                {renderToneSlider('temperature', 'Temp (Cool ↔ Warm)', -100, 100, 1)}
-                {renderToneSlider('tint', 'Tint (Green ↔ Magenta)', -100, 100, 1)}
-
-                <div className="sub-divider">Tone</div>
-                {renderToneSlider('exposure', 'Exposure', -3, 3, 0.05, (v) =>
-                  `${v > 0 ? '+' : ''}${v.toFixed(2)} EV`
-                )}
-                {renderToneSlider('contrast', 'Contrast', -100, 100, 1)}
-                {renderToneSlider('highlights', 'Highlights', -100, 100, 1)}
-                {renderToneSlider('shadows', 'Shadows', -100, 100, 1)}
-                {renderToneSlider('whites', 'Whites', -100, 100, 1)}
-                {renderToneSlider('blacks', 'Blacks', -100, 100, 1)}
-
-                <div className="sub-divider">Presence</div>
-                {renderToneSlider('vibrance', 'Vibrance', -100, 100, 1)}
-                {renderToneSlider('saturation', 'Saturation', -100, 100, 1)}
-              </AccordionSection>
-
-              {/* B. Tone Curves (Point + Parametric + Live Histogram) */}
-              <AccordionSection
-                title="Tone Curves"
-                isOpen={openSections.curves}
-                isModified={isCurvesModified}
-                onToggle={() => toggleSection('curves')}
-                onReset={() =>
-                  updateActiveDevelop(
-                    selectedLayer.id,
-                    (prev) => ({ ...prev, curves: createDefaultCurves() }),
-                    'Reset Tone Curves'
-                  )
-                }
-              >
-                <CurvesEditor
-                  curves={dev.curves}
-                  histogram={histogram}
-                  coalescePrefix={`curves:${selectedLayer.id}`}
-                  onChange={(nextCurves, ck) =>
-                    updateActiveDevelop(
-                      selectedLayer.id,
-                      (prev) => ({ ...prev, curves: nextCurves }),
-                      'Adjust Tone Curve',
-                      ck
-                    )
-                  }
-                />
-              </AccordionSection>
-
-              {/* C. 8-Band HSL Color Mixer */}
-              <AccordionSection
-                title="HSL Color Mixer"
-                isOpen={openSections.hsl}
-                isModified={isHslModified}
-                onToggle={() => toggleSection('hsl')}
-                onReset={() =>
-                  updateActiveDevelop(
-                    selectedLayer.id,
-                    (prev) => ({ ...prev, hsl: createDefaultHslMixer() }),
-                    'Reset HSL Mixer'
-                  )
-                }
-              >
-                <HslMixerWidget
-                  hsl={dev.hsl}
-                  coalescePrefix={`hsl:${selectedLayer.id}`}
-                  onChange={(nextHsl, ck) =>
-                    updateActiveDevelop(
-                      selectedLayer.id,
-                      (prev) => ({ ...prev, hsl: nextHsl }),
-                      'Adjust HSL Mixer',
-                      ck
-                    )
-                  }
-                />
-              </AccordionSection>
-
-              {/* D. 3-Way Color Grading Wheels */}
-              <AccordionSection
-                title="Color Grading"
-                isOpen={openSections.grading}
-                isModified={isGradingModified}
-                onToggle={() => toggleSection('grading')}
-                onReset={() =>
-                  updateActiveDevelop(
-                    selectedLayer.id,
-                    (prev) => ({ ...prev, grading: createDefaultColorGrading() }),
-                    'Reset Color Grading'
-                  )
-                }
-              >
-                <ColorGradingWidget
-                  grading={dev.grading}
-                  coalescePrefix={`grade:${selectedLayer.id}`}
-                  onChange={(nextGrading, ck) =>
-                    updateActiveDevelop(
-                      selectedLayer.id,
-                      (prev) => ({ ...prev, grading: nextGrading }),
-                      'Adjust Color Grading',
-                      ck
-                    )
-                  }
-                />
-              </AccordionSection>
-
-              {/* E. Texture, Details, Clarity & Dehaze */}
-              <AccordionSection
-                title="Texture, Details & Dehaze"
-                isOpen={openSections.details}
-                isModified={isDetailsModified}
-                onToggle={() => toggleSection('details')}
-                onReset={() =>
-                  updateActiveDevelop(
-                    selectedLayer.id,
-                    (prev) => ({
-                      ...prev,
-                      details: {
-                        ...createDefaultDetailEffects(),
-                        grain: prev.details.grain,
-                      },
-                    }),
-                    'Reset Details & Dehaze'
-                  )
-                }
-              >
-                {(
-                  [
-                    ['texture', 'Texture', -100, 100],
-                    ['clarity', 'Clarity', -100, 100],
-                    ['dehaze', 'Dehaze', -100, 100],
-                    ['sharpening', 'Sharpening (Details)', 0, 100],
-                  ] as const
-                ).map(([key, label, min, max]) => (
-                  <div className="control-row compact" key={key}>
-                    <div
-                      className="control-label-line"
-                      onDoubleClick={() =>
-                        updateActiveDevelop(
-                          selectedLayer.id,
-                          (prev) => ({
-                            ...prev,
-                            details: { ...prev.details, [key]: 0 },
-                          }),
-                          `Reset ${label}`
-                        )
-                      }
-                    >
-                      <span>{label}</span>
-                      <span className="control-val">
-                        {dev.details[key] > 0 ? `+${dev.details[key]}` : dev.details[key]}
-                      </span>
+                    <div className="figma-select-group" style={{ marginBottom: 10 }}>
+                      <span className="figma-field-label">Creative Profile</span>
+                      <select
+                        className="figma-select"
+                        value={dev.preset}
+                        onChange={(e) =>
+                          updateActiveDevelop(
+                            selectedLayer.id,
+                            (prev) => ({
+                              ...prev,
+                              preset: e.target.value as ColorAdjustments['preset'],
+                            }),
+                            'Change Creative Profile'
+                          )
+                        }
+                      >
+                        {filterPresets.map((fp) => (
+                          <option key={fp.id} value={fp.id}>
+                            {fp.name}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                    <input
-                      type="range"
-                      min={min}
-                      max={max}
-                      step={1}
-                      value={dev.details[key]}
-                      onChange={(e) =>
+
+                    <div className="sub-divider">White Balance</div>
+                    {renderDevelopSlider(
+                      'temperature',
+                      'Temperature',
+                      -100,
+                      100,
+                      1,
+                      undefined,
+                      'linear-gradient(90deg, #3b82f6, #71717a, #f59e0b)'
+                    )}
+                    {renderDevelopSlider(
+                      'tint',
+                      'Tint',
+                      -100,
+                      100,
+                      1,
+                      undefined,
+                      'linear-gradient(90deg, #22c55e, #71717a, #ec4899)'
+                    )}
+
+                    <div className="sub-divider">Tone</div>
+                    {renderDevelopSlider(
+                      'exposure',
+                      'Exposure',
+                      -3,
+                      3,
+                      0.05,
+                      (v) => `${v > 0 ? '+' : ''}${v.toFixed(2)} EV`
+                    )}
+                    {renderDevelopSlider('contrast', 'Contrast', -100, 100, 1)}
+                    {renderDevelopSlider('highlights', 'Highlights', -100, 100, 1)}
+                    {renderDevelopSlider('shadows', 'Shadows', -100, 100, 1)}
+                    {renderDevelopSlider('whites', 'Whites', -100, 100, 1)}
+                    {renderDevelopSlider('blacks', 'Blacks', -100, 100, 1)}
+
+                    <div className="sub-divider">Presence</div>
+                    {renderDevelopSlider('vibrance', 'Vibrance', -100, 100, 1)}
+                    {renderDevelopSlider('saturation', 'Saturation', -100, 100, 1)}
+                  </CollapsibleCard>
+
+                  {/* 2. Tone Curves */}
+                  <CollapsibleCard
+                    title="Tone Curves"
+                    isOpen={openSections.curves}
+                    isModified={isCurvesModified}
+                    onToggle={() => toggleSection('curves')}
+                    onReset={() =>
+                      updateActiveDevelop(
+                        selectedLayer.id,
+                        (prev) => ({ ...prev, curves: createDefaultCurves() }),
+                        'Reset Tone Curves'
+                      )
+                    }
+                  >
+                    <CurvesEditor
+                      curves={dev.curves}
+                      histogram={histogram}
+                      coalescePrefix={`curves:${selectedLayer.id}`}
+                      onChange={(nextCurves, ck) =>
                         updateActiveDevelop(
                           selectedLayer.id,
-                          (prev) => ({
-                            ...prev,
-                            details: {
-                              ...prev.details,
-                              [key]: Number(e.target.value),
-                            },
-                          }),
-                          `Adjust ${label}`,
-                          `det:${selectedLayer.id}:${key}`
+                          (prev) => ({ ...prev, curves: nextCurves }),
+                          'Adjust Tone Curve',
+                          ck
                         )
                       }
                     />
-                  </div>
-                ))}
-              </AccordionSection>
+                  </CollapsibleCard>
 
-              {/* F. Silver-Halide Film Grain */}
-              <AccordionSection
-                title="Film Grain"
-                isOpen={openSections.grain}
-                isModified={isGrainModified}
-                onToggle={() => toggleSection('grain')}
-                onReset={() =>
-                  updateActiveDevelop(
-                    selectedLayer.id,
-                    (prev) => ({
-                      ...prev,
-                      details: {
-                        ...prev.details,
-                        grain: createDefaultDetailEffects().grain,
-                      },
-                    }),
-                    'Reset Film Grain'
-                  )
-                }
-              >
-                {(
-                  [
-                    ['amount', 'Amount', 0, 100],
-                    ['size', 'Grain Size', 10, 100],
-                    ['roughness', 'Roughness', 0, 100],
-                  ] as const
-                ).map(([key, label, min, max]) => (
-                  <div className="control-row compact" key={key}>
-                    <div className="control-label-line">
-                      <span>{label}</span>
-                      <span className="control-val">{dev.details.grain[key]}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={min}
-                      max={max}
-                      step={1}
-                      value={dev.details.grain[key]}
-                      onChange={(e) =>
+                  {/* 3. 8-Band HSL Color Mixer */}
+                  <CollapsibleCard
+                    title="HSL Color Mixer"
+                    isOpen={openSections.hsl}
+                    isModified={isHslModified}
+                    onToggle={() => toggleSection('hsl')}
+                    onReset={() =>
+                      updateActiveDevelop(
+                        selectedLayer.id,
+                        (prev) => ({ ...prev, hsl: createDefaultHslMixer() }),
+                        'Reset HSL Mixer'
+                      )
+                    }
+                  >
+                    <HslMixerWidget
+                      hsl={dev.hsl}
+                      coalescePrefix={`hsl:${selectedLayer.id}`}
+                      onChange={(nextHsl, ck) =>
                         updateActiveDevelop(
                           selectedLayer.id,
-                          (prev) => ({
-                            ...prev,
-                            details: {
-                              ...prev.details,
-                              grain: {
-                                ...prev.details.grain,
-                                [key]: Number(e.target.value),
+                          (prev) => ({ ...prev, hsl: nextHsl }),
+                          'Adjust HSL Mixer',
+                          ck
+                        )
+                      }
+                    />
+                  </CollapsibleCard>
+
+                  {/* 4. 3-Way Color Grading Wheels */}
+                  <CollapsibleCard
+                    title="Color Grading"
+                    isOpen={openSections.grading}
+                    isModified={isGradingModified}
+                    onToggle={() => toggleSection('grading')}
+                    onReset={() =>
+                      updateActiveDevelop(
+                        selectedLayer.id,
+                        (prev) => ({
+                          ...prev,
+                          grading: createDefaultColorGrading(),
+                        }),
+                        'Reset Color Grading'
+                      )
+                    }
+                  >
+                    <ColorGradingWidget
+                      grading={dev.grading}
+                      coalescePrefix={`grade:${selectedLayer.id}`}
+                      onChange={(nextGrading, ck) =>
+                        updateActiveDevelop(
+                          selectedLayer.id,
+                          (prev) => ({ ...prev, grading: nextGrading }),
+                          'Adjust Color Grading',
+                          ck
+                        )
+                      }
+                    />
+                  </CollapsibleCard>
+
+                  {/* 5. Texture, Details & Dehaze */}
+                  <CollapsibleCard
+                    title="Texture, Details & Dehaze"
+                    isOpen={openSections.details}
+                    isModified={isDetailsModified}
+                    onToggle={() => toggleSection('details')}
+                    onReset={() =>
+                      updateActiveDevelop(
+                        selectedLayer.id,
+                        (prev) => ({
+                          ...prev,
+                          details: {
+                            ...createDefaultDetailEffects(),
+                            grain: prev.details.grain,
+                          },
+                        }),
+                        'Reset Details & Dehaze'
+                      )
+                    }
+                  >
+                    {(
+                      [
+                        ['texture', 'Texture', -100, 100],
+                        ['clarity', 'Clarity', -100, 100],
+                        ['dehaze', 'Dehaze', -100, 100],
+                        ['sharpening', 'Sharpening (Details)', 0, 100],
+                      ] as const
+                    ).map(([key, label, min, max]) => (
+                      <StudioSlider
+                        key={key}
+                        label={label}
+                        value={dev.details[key]}
+                        min={min}
+                        max={max}
+                        defaultValue={0}
+                        onChange={(v) =>
+                          updateActiveDevelop(
+                            selectedLayer.id,
+                            (prev) => ({
+                              ...prev,
+                              details: {
+                                ...prev.details,
+                                [key]: v,
                               },
-                            },
-                          }),
-                          `Adjust Grain ${label}`,
-                          `grain:${selectedLayer.id}:${key}`
-                        )
-                      }
-                    />
-                  </div>
-                ))}
-              </AccordionSection>
+                            }),
+                            `Adjust ${label}`,
+                            `det:${selectedLayer.id}:${key}`
+                          )
+                        }
+                        onReset={() =>
+                          updateActiveDevelop(
+                            selectedLayer.id,
+                            (prev) => ({
+                              ...prev,
+                              details: { ...prev.details, [key]: 0 },
+                            }),
+                            `Reset ${label}`
+                          )
+                        }
+                      />
+                    ))}
+                  </CollapsibleCard>
+
+                  {/* 6. Film Grain */}
+                  <CollapsibleCard
+                    title="Film Grain"
+                    isOpen={openSections.grain}
+                    isModified={isGrainModified}
+                    onToggle={() => toggleSection('grain')}
+                    onReset={() =>
+                      updateActiveDevelop(
+                        selectedLayer.id,
+                        (prev) => ({
+                          ...prev,
+                          details: {
+                            ...prev.details,
+                            grain: createDefaultDetailEffects().grain,
+                          },
+                        }),
+                        'Reset Film Grain'
+                      )
+                    }
+                  >
+                    {(
+                      [
+                        ['amount', 'Grain Amount', 0, 100, 0],
+                        ['size', 'Grain Size', 10, 100, 35],
+                        ['roughness', 'Roughness', 0, 100, 50],
+                      ] as const
+                    ).map(([key, label, min, max, def]) => (
+                      <StudioSlider
+                        key={key}
+                        label={label}
+                        value={dev.details.grain[key]}
+                        min={min}
+                        max={max}
+                        defaultValue={def}
+                        onChange={(v) =>
+                          updateActiveDevelop(
+                            selectedLayer.id,
+                            (prev) => ({
+                              ...prev,
+                              details: {
+                                ...prev.details,
+                                grain: {
+                                  ...prev.details.grain,
+                                  [key]: v,
+                                },
+                              },
+                            }),
+                            `Adjust ${label}`,
+                            `grain:${selectedLayer.id}:${key}`
+                          )
+                        }
+                        onReset={() =>
+                          updateActiveDevelop(
+                            selectedLayer.id,
+                            (prev) => ({
+                              ...prev,
+                              details: {
+                                ...prev.details,
+                                grain: { ...prev.details.grain, [key]: def },
+                              },
+                            }),
+                            `Reset ${label}`
+                          )
+                        }
+                      />
+                    ))}
+                  </CollapsibleCard>
+                </>
+              )}
+
+              {/* TAB 3: MASKS & BRUSH */}
+              {inspectorTab === 'masks' && <MaskingPanel layer={selectedLayer} />}
             </>
+          ) : (
+            /* Canvas Artboard & Background Settings (when no piece is selected) */
+            <div className="figma-section">
+              <div className="figma-section-title-row">
+                <span>Artboard & Surface</span>
+              </div>
+
+              <div className="figma-select-group">
+                <span className="figma-field-label">
+                  Dimensions ({doc.canvas.width} × {doc.canvas.height})
+                </span>
+                <select
+                  className="figma-select"
+                  value={`${doc.canvas.width}x${doc.canvas.height}`}
+                  onChange={(e) => {
+                    const [w, h] = e.target.value.split('x').map(Number);
+                    if (w && h) setCanvasDimensions(w, h);
+                  }}
+                >
+                  {CANVAS_PRESETS.map((p) => (
+                    <option key={`${p.w}x${p.h}`} value={`${p.w}x${p.h}`}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="figma-select-group" style={{ marginTop: 8 }}>
+                <span className="figma-field-label">Backdrop Material</span>
+                <select
+                  className="figma-select"
+                  value={doc.canvas.background.pluginId}
+                  onChange={(e) => setCanvasBackgroundPlugin(e.target.value)}
+                >
+                  {backgrounds.map((bg) => (
+                    <option key={bg.id} value={bg.id}>
+                      {bg.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div style={{ marginTop: 10 }}>
+                <SchemaParamControls
+                  schema={activeBgPlugin.paramsSchema}
+                  values={doc.canvas.background.params}
+                  coalescePrefix="canvasBg"
+                  onChange={(key, val, cKey) =>
+                    setCanvasBackgroundParam(key, val, cKey)
+                  }
+                />
+              </div>
+            </div>
           )}
-
-          {/* TAB 3: PHOTOSHOP / LIGHTROOM MASKING & BRUSH */}
-          {inspectorTab === 'masks' && <MaskingPanel layer={selectedLayer} />}
-        </>
-      ) : (
-        /* Canvas Artboard & Background Settings (shown when no piece is selected) */
-        <div className="panel-section">
-          <div className="section-header">
-            <span>Canvas & Backdrop</span>
-          </div>
-
-          <div className="control-row">
-            <div className="control-label-line">
-              <span>Aspect & Size Preset</span>
-              <span className="control-val">
-                {doc.canvas.width}×{doc.canvas.height}
-              </span>
-            </div>
-            <select
-              value={`${doc.canvas.width}x${doc.canvas.height}`}
-              onChange={(e) => {
-                const [w, h] = e.target.value.split('x').map(Number);
-                if (w && h) setCanvasDimensions(w, h);
-              }}
-            >
-              {CANVAS_PRESETS.map((p) => (
-                <option key={`${p.w}x${p.h}`} value={`${p.w}x${p.h}`}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="control-row">
-            <div className="control-label-line">
-              <span>Surface Material</span>
-            </div>
-            <select
-              value={doc.canvas.background.pluginId}
-              onChange={(e) => setCanvasBackgroundPlugin(e.target.value)}
-            >
-              {backgrounds.map((bg) => (
-                <option key={bg.id} value={bg.id}>
-                  {bg.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <SchemaParamControls
-            schema={activeBgPlugin.paramsSchema}
-            values={doc.canvas.background.params}
-            coalescePrefix="canvasBg"
-            onChange={(key, val, cKey) =>
-              setCanvasBackgroundParam(key, val, cKey)
-            }
-          />
         </div>
-      )}
+      </div>
     </div>
   );
 };

@@ -5,16 +5,17 @@ import type {
   HslBandId,
   HslMixerSettings,
 } from '@core/document/types';
+import { StudioSlider } from './StudioSlider';
 
-const HSL_BAND_UI: { id: HslBandId; label: string; swatch: string }[] = [
-  { id: 'red', label: 'Red', swatch: '#ef4444' },
-  { id: 'orange', label: 'Orange', swatch: '#f97316' },
-  { id: 'yellow', label: 'Yellow', swatch: '#eab308' },
-  { id: 'green', label: 'Green', swatch: '#22c55e' },
-  { id: 'aqua', label: 'Aqua', swatch: '#06b6d4' },
-  { id: 'blue', label: 'Blue', swatch: '#3b82f6' },
-  { id: 'purple', label: 'Purple', swatch: '#a855f7' },
-  { id: 'magenta', label: 'Magenta', swatch: '#ec4899' },
+const HSL_BAND_UI: { id: HslBandId; label: string; swatch: string; deg: number }[] = [
+  { id: 'red', label: 'Red', swatch: '#ef4444', deg: 0 },
+  { id: 'orange', label: 'Orange', swatch: '#f97316', deg: 30 },
+  { id: 'yellow', label: 'Yellow', swatch: '#eab308', deg: 54 },
+  { id: 'green', label: 'Green', swatch: '#22c55e', deg: 125 },
+  { id: 'aqua', label: 'Aqua', swatch: '#06b6d4', deg: 185 },
+  { id: 'blue', label: 'Blue', swatch: '#3b82f6', deg: 225 },
+  { id: 'purple', label: 'Purple', swatch: '#a855f7', deg: 275 },
+  { id: 'magenta', label: 'Magenta', swatch: '#ec4899', deg: 325 },
 ];
 
 interface HslMixerWidgetProps {
@@ -48,9 +49,12 @@ export const HslMixerWidget: React.FC<HslMixerWidgetProps> = ({
     );
   };
 
+  const hueGrad = `linear-gradient(90deg, hsl(${meta.deg - 36}, 80%, 52%), hsl(${meta.deg}, 85%, 52%), hsl(${meta.deg + 36}, 80%, 52%))`;
+  const satGrad = `linear-gradient(90deg, #52525b, ${meta.swatch})`;
+  const lumGrad = `linear-gradient(90deg, #18181b, ${meta.swatch}, #f8fafc)`;
+
   return (
     <div>
-      {/* 8 Color Swatch Dots */}
       <div className="hsl-dot-row">
         {HSL_BAND_UI.map((b) => {
           const bandVal = hsl[b.id];
@@ -67,27 +71,14 @@ export const HslMixerWidget: React.FC<HslMixerWidgetProps> = ({
               title={`${b.label} Band`}
               onClick={() => setSelectedBand(b.id)}
             >
-              <span
-                className="hsl-dot-core"
-                style={{ background: b.swatch }}
-              />
+              <span className="hsl-dot-core" style={{ background: b.swatch }} />
               {isModified && <span className="hsl-dot-ring" />}
             </button>
           );
         })}
       </div>
 
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          fontSize: 11.5,
-          marginBottom: 6,
-          color: meta.swatch,
-          fontWeight: 600,
-        }}
-      >
+      <div className="hsl-band-header" style={{ color: meta.swatch }}>
         <span>{meta.label} Channel</span>
         <button
           type="button"
@@ -103,39 +94,39 @@ export const HslMixerWidget: React.FC<HslMixerWidgetProps> = ({
         </button>
       </div>
 
-      {(
-        [
-          ['hue', 'Hue Shift'],
-          ['saturation', 'Saturation'],
-          ['luminance', 'Luminance'],
-        ] as const
-      ).map(([field, label]) => (
-        <div className="control-row compact" key={field}>
-          <div
-            className="control-label-line"
-            onDoubleClick={() => updateBandField(field, 0)}
-            title="Double-click to reset to 0"
-          >
-            <span>{label}</span>
-            <span className="control-val">
-              {active[field] > 0 ? `+${active[field]}` : active[field]}
-            </span>
-          </div>
-          <input
-            type="range"
-            min={-100}
-            max={100}
-            step={1}
-            value={active[field]}
-            onChange={(e) => updateBandField(field, Number(e.target.value))}
-          />
-        </div>
-      ))}
+      <StudioSlider
+        label="Hue Shift"
+        value={active.hue}
+        min={-100}
+        max={100}
+        defaultValue={0}
+        trackGradient={hueGrad}
+        onChange={(v) => updateBandField('hue', v)}
+        onReset={() => updateBandField('hue', 0)}
+      />
+      <StudioSlider
+        label="Saturation"
+        value={active.saturation}
+        min={-100}
+        max={100}
+        defaultValue={0}
+        trackGradient={satGrad}
+        onChange={(v) => updateBandField('saturation', v)}
+        onReset={() => updateBandField('saturation', 0)}
+      />
+      <StudioSlider
+        label="Luminance"
+        value={active.luminance}
+        min={-100}
+        max={100}
+        defaultValue={0}
+        trackGradient={lumGrad}
+        onChange={(v) => updateBandField('luminance', v)}
+        onReset={() => updateBandField('luminance', 0)}
+      />
     </div>
   );
 };
-
-// --- 3-Way Color Grading Wheels (Shadows / Midtones / Highlights) ---
 
 interface MiniColorWheelProps {
   label: string;
@@ -156,7 +147,7 @@ const MiniColorWheel: React.FC<MiniColorWheelProps> = ({
 }) => {
   const wheelRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
-  const size = 76;
+  const size = 78;
   const radius = size * 0.5;
 
   const updateFromPointer = (e: React.PointerEvent) => {
@@ -169,10 +160,7 @@ const MiniColorWheel: React.FC<MiniColorWheelProps> = ({
     const sat = Math.min(100, Math.round((dist / Math.max(1, maxR)) * 100));
     let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
     if (deg < 0) deg += 360;
-    onChange(
-      { ...zone, hue: Math.round(deg), saturation: sat },
-      coalesceKey
-    );
+    onChange({ ...zone, hue: Math.round(deg), saturation: sat }, coalesceKey);
   };
 
   const rad = (zone.hue * Math.PI) / 180;
@@ -181,7 +169,10 @@ const MiniColorWheel: React.FC<MiniColorWheelProps> = ({
   const puckY = radius + Math.sin(rad) * puckDist;
 
   return (
-    <div className={`grade-wheel-col ${isActive ? 'active' : ''}`} onClick={onSelect}>
+    <div
+      className={`grade-wheel-col ${isActive ? 'active' : ''}`}
+      onClick={onSelect}
+    >
       <div className="grade-wheel-title">{label}</div>
       <div
         ref={wheelRef}
@@ -243,7 +234,6 @@ export const ColorGradingWidget: React.FC<ColorGradingWidgetProps> = ({
 
   return (
     <div>
-      {/* 3 Compact Side-by-Side Colorist Wheels */}
       <div className="grade-wheels-row">
         <MiniColorWheel
           label="Shadows"
@@ -271,87 +261,58 @@ export const ColorGradingWidget: React.FC<ColorGradingWidgetProps> = ({
         />
       </div>
 
-      {/* Selected Wheel Fine Controls */}
-      <div className="control-row compact">
-        <div
-          className="control-label-line"
-          onDoubleClick={() =>
-            onChange({
+      <StudioSlider
+        label={`${activeZone.charAt(0).toUpperCase() + activeZone.slice(1)} Luminance`}
+        value={current.luminance}
+        min={-100}
+        max={100}
+        defaultValue={0}
+        onChange={(v) =>
+          onChange(
+            {
               ...grading,
-              [activeZone]: { ...current, luminance: 0 },
-            })
-          }
-        >
-          <span style={{ textTransform: 'capitalize' }}>
-            {activeZone} Luminance
-          </span>
-          <span className="control-val">{current.luminance}</span>
-        </div>
-        <input
-          type="range"
-          min={-100}
-          max={100}
-          step={1}
-          value={current.luminance}
-          onChange={(e) =>
-            onChange(
-              {
-                ...grading,
-                [activeZone]: { ...current, luminance: Number(e.target.value) },
-              },
-              `${coalescePrefix}:gradeLum:${activeZone}`
-            )
-          }
-        />
-      </div>
+              [activeZone]: { ...current, luminance: v },
+            },
+            `${coalescePrefix}:gradeLum:${activeZone}`
+          )
+        }
+        onReset={() =>
+          onChange({
+            ...grading,
+            [activeZone]: { ...current, luminance: 0 },
+          })
+        }
+      />
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        <div className="control-row compact">
-          <div
-            className="control-label-line"
-            onDoubleClick={() => onChange({ ...grading, blending: 50 })}
-          >
-            <span>Blending</span>
-            <span className="control-val">{grading.blending}</span>
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            step={1}
-            value={grading.blending}
-            onChange={(e) =>
-              onChange(
-                { ...grading, blending: Number(e.target.value) },
-                `${coalescePrefix}:gradeBlend`
-              )
-            }
-          />
-        </div>
+      <StudioSlider
+        label="Zone Blending"
+        value={grading.blending}
+        min={0}
+        max={100}
+        defaultValue={50}
+        onChange={(v) =>
+          onChange(
+            { ...grading, blending: v },
+            `${coalescePrefix}:gradeBlend`
+          )
+        }
+        onReset={() => onChange({ ...grading, blending: 50 })}
+      />
 
-        <div className="control-row compact">
-          <div
-            className="control-label-line"
-            onDoubleClick={() => onChange({ ...grading, balance: 0 })}
-          >
-            <span>Balance</span>
-            <span className="control-val">{grading.balance}</span>
-          </div>
-          <input
-            type="range"
-            min={-100}
-            max={100}
-            step={1}
-            value={grading.balance}
-            onChange={(e) =>
-              onChange(
-                { ...grading, balance: Number(e.target.value) },
-                `${coalescePrefix}:gradeBal`
-              )
-            }
-          />
-        </div>
-      </div>
+      <StudioSlider
+        label="Shadow / Highlight Balance"
+        value={grading.balance}
+        min={-100}
+        max={100}
+        defaultValue={0}
+        onChange={(v) =>
+          onChange(
+            { ...grading, balance: v },
+            `${coalescePrefix}:gradeBal`
+          )
+        }
+        onReset={() => onChange({ ...grading, balance: 0 })}
+      />
     </div>
   );
 };
