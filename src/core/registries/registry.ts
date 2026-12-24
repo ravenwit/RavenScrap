@@ -75,15 +75,6 @@ export interface BackgroundPlugin {
 export interface FilterPresetPlugin {
   id: ColorAdjustments['preset'];
   name: string;
-  /** Returns effective adjustments or pixel transform descriptor. */
-  transformAdjustments(base: ColorAdjustments): {
-    brightness: number;
-    contrast: number;
-    saturation: number;
-    sepia: number;
-    grayscale: number;
-    warmTint: number;
-  };
 }
 
 export interface ToolOverlayContext {
@@ -94,6 +85,8 @@ export interface ToolOverlayContext {
   queuedStrokes: Point2D[][];
   dragStart: Point2D | null;
   dragCurrent: Point2D | null;
+  hoverCanvasPt: Point2D | null;
+  altPressed: boolean;
   selectedLayers: FragmentLayer[];
 }
 

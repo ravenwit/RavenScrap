@@ -110,6 +110,14 @@ export const LayersPanel: React.FC = () => {
                 </div>
                 <div className="layer-sub">
                   {edgeName} · {Math.round(layer.appearance.opacity * 100)}%
+                  {(layer.layerMask || (layer.adjustmentMasks?.length ?? 0) > 0) && (
+                    <span style={{ color: '#f59e0b', marginLeft: 5 }}>
+                      · {(layer.layerMask ? 1 : 0) + (layer.adjustmentMasks?.length ?? 0)} mask
+                      {(layer.layerMask ? 1 : 0) + (layer.adjustmentMasks?.length ?? 0) > 1
+                        ? 's'
+                        : ''}
+                    </span>
+                  )}
                 </div>
               </div>
 

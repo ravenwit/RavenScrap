@@ -68,6 +68,27 @@ export const EditorShell: React.FC = () => {
       }
 
       if (!isMod && !e.altKey) {
+        if (e.key === '[') {
+          e.preventDefault();
+          state.adjustBrushSize(0.84);
+          return;
+        }
+        if (e.key === ']') {
+          e.preventDefault();
+          state.adjustBrushSize(1.19);
+          return;
+        }
+        if (e.key.toLowerCase() === 'x' && state.activeToolId === 'mask-brush') {
+          e.preventDefault();
+          state.toggleBrushPaintErase();
+          return;
+        }
+        if (e.key.toLowerCase() === 'o' || e.key === '\\') {
+          e.preventDefault();
+          state.toggleMaskOverlay();
+          return;
+        }
+
         const upper = e.key.toUpperCase();
         const matchedTool = toolRegistry
           .list()

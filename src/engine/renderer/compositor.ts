@@ -14,19 +14,18 @@ import {
   backgroundRegistry,
   toolRegistry,
 } from '@core/registries/registry';
+import type { MaskRuntime } from '@engine/storage/maskStorage';
 import {
   FragmentBitmapCache,
+  LiveBrushPreviewSession,
   rasterizeFragmentToCanvas,
   type LoadedAssetRuntime,
   type RenderedFragmentBitmap,
 } from './fragmentCache';
 
 export interface ViewportCamera {
-  /** Screen X translation (in CSS pixels) of canvas origin (0,0). */
   panX: number;
-  /** Screen Y translation (in CSS pixels) of canvas origin (0,0). */
   panY: number;
-  /** Canvas-to-CSS-pixel zoom multiplier. */
   zoom: number;
 }
 
@@ -83,7 +82,6 @@ export function hitTestGizmoHandles(
 ): GizmoHandleType | null {
   if (layer.locked || !layer.visible) return null;
   const handles = getLayerGizmoHandles(layer, viewportZoom);
-  // >= 44px diameter touch hit target in CSS pixels
   const hitRadius = (isTouch ? 23 : 11) / Math.max(0.05, viewportZoom);
 
   if (distance(canvasPt, handles.rotateHandle) <= hitRadius) {
@@ -99,9 +97,6 @@ export function hitTestGizmoHandles(
   return null;
 }
 
-/**
- * Hit-tests visible layers top-to-bottom against exact polygon-with-holes geometry.
- */
 export function hitTestLayers(
   doc: ProjectDocument,
   canvasPt: Point2D,
@@ -146,13 +141,86 @@ function drawLayerBitmap(
     (t.flipY ? -1 : 1) * t.scaleY
   );
 
-  // Exact anchor-relative source coordinates (zero rounding drift)
   const drawX = rendered.offsetX - t.anchorX;
   const drawY = rendered.offsetY - t.anchorY;
   const drawW = rendered.canvas.width / rendered.scale;
   const drawH = rendered.canvas.height / rendered.scale;
 
   ctx.drawImage(rendered.canvas, drawX, drawY, drawW, drawH);
+  ctx.restore();
+}
+
+let rubyOverlayScratch: HTMLCanvasElement | null = null;
+
+/**
+ * Renders Lightroom/Photoshop-style translucent Ruby Red Mask Overlay over the active fragment.
+ */
+function drawRubyMaskOverlay(
+  ctx: CanvasRenderingContext2D,
+  layer: FragmentLayer,
+  maskRuntime: MaskRuntime,
+  inverted: boolean
+): void {
+  if (typeof document === 'undefined') return;
+  if (!rubyOverlayScratch) {
+    rubyOverlayScratch = document.createElement('canvas');
+  }
+  const w = maskRuntime.width;
+  const h = maskRuntime.height;
+  rubyOverlayScratch.width = w;
+  rubyOverlayScratch.height = h;
+  const rctx = rubyOverlayScratch.getContext('2d');
+  if (!rctx) return;
+
+  rctx.clearRect(0, 0, w, h);
+  if (inverted) {
+    rctx.fillStyle = 'rgba(239, 68, 68, 0.52)';
+    rctx.fillRect(0, 0, w, h);
+    rctx.globalCompositeOperation = 'destination-out';
+    rctx.drawImage(maskRuntime.canvas, 0, 0);
+    rctx.globalCompositeOperation = 'source-over';
+  } else {
+    rctx.drawImage(maskRuntime.canvas, 0, 0);
+    rctx.globalCompositeOperation = 'source-in';
+    rctx.fillStyle = 'rgba(239, 68, 68, 0.52)';
+    rctx.fillRect(0, 0, w, h);
+    rctx.globalCompositeOperation = 'source-over';
+  }
+
+  const t = layer.transform;
+  ctx.save();
+  ctx.translate(t.x, t.y);
+  ctx.rotate(t.rotation);
+  ctx.scale((t.flipX ? -1 : 1) * t.scaleX, (t.flipY ? -1 : 1) * t.scaleY);
+
+  // Clip strictly to the fragment's polygon (including holes) in anchor-relative source space
+  ctx.beginPath();
+  const outer = layer.mask.outer;
+  if (outer.length >= 3) {
+    ctx.moveTo(outer[0][0] - t.anchorX, outer[0][1] - t.anchorY);
+    for (let i = 1; i < outer.length; i++) {
+      ctx.lineTo(outer[i][0] - t.anchorX, outer[i][1] - t.anchorY);
+    }
+    ctx.closePath();
+  }
+  for (const hole of layer.mask.holes) {
+    if (hole.length >= 3) {
+      ctx.moveTo(hole[0][0] - t.anchorX, hole[0][1] - t.anchorY);
+      for (let i = 1; i < hole.length; i++) {
+        ctx.lineTo(hole[i][0] - t.anchorX, hole[i][1] - t.anchorY);
+      }
+      ctx.closePath();
+    }
+  }
+  ctx.clip('evenodd');
+
+  ctx.drawImage(
+    rubyOverlayScratch,
+    -t.anchorX,
+    -t.anchorY,
+    maskRuntime.sourceWidth,
+    maskRuntime.sourceHeight
+  );
   ctx.restore();
 }
 
@@ -168,7 +236,6 @@ function drawSelectionGizmo(
 
   ctx.save();
 
-  // Subtle polygon contour highlight so user sees exact irregular torn piece selected
   const outerCanvas = layer.mask.outer.map((p) => sourceToCanvas(p, layer.transform));
   if (outerCanvas.length >= 3) {
     ctx.beginPath();
@@ -183,7 +250,6 @@ function drawSelectionGizmo(
   }
 
   if (showHandles && !layer.locked) {
-    // Oriented bounding frame
     ctx.beginPath();
     ctx.moveTo(nw[0], nw[1]);
     ctx.lineTo(ne[0], ne[1]);
@@ -196,7 +262,6 @@ function drawSelectionGizmo(
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Rotation stem
     ctx.beginPath();
     ctx.moveTo(handles.topCenter[0], handles.topCenter[1]);
     ctx.lineTo(handles.rotateHandle[0], handles.rotateHandle[1]);
@@ -204,7 +269,6 @@ function drawSelectionGizmo(
     ctx.strokeStyle = '#f59e0b';
     ctx.stroke();
 
-    // Corner resize handles
     const handleRadius = 5.5 * inv;
     for (const pt of [nw, ne, se, sw]) {
       ctx.beginPath();
@@ -216,7 +280,6 @@ function drawSelectionGizmo(
       ctx.stroke();
     }
 
-    // Rotation knob
     ctx.beginPath();
     ctx.arc(handles.rotateHandle[0], handles.rotateHandle[1], 6.5 * inv, 0, Math.PI * 2);
     ctx.fillStyle = '#f59e0b';
@@ -237,7 +300,11 @@ export interface ViewportRenderParams {
   document: ProjectDocument;
   camera: ViewportCamera;
   assets: Map<string, LoadedAssetRuntime>;
+  masks: Map<string, MaskRuntime>;
   cache: FragmentBitmapCache;
+  liveBrushSession: LiveBrushPreviewSession | null;
+  showMaskOverlay: boolean;
+  activeMaskTarget: { kind: 'global' } | { kind: 'layer-mask' } | { kind: 'adjustment-mask'; id: string };
   selectedLayerIds: string[];
   activeToolId: string;
   toolParams: Record<string, unknown>;
@@ -245,6 +312,8 @@ export interface ViewportRenderParams {
   queuedStrokes: Point2D[][];
   dragStart: Point2D | null;
   dragCurrent: Point2D | null;
+  hoverCanvasPt: Point2D | null;
+  altPressed: boolean;
 }
 
 export function renderViewportFrame(params: ViewportRenderParams): void {
@@ -256,7 +325,11 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     document: doc,
     camera,
     assets,
+    masks,
     cache,
+    liveBrushSession,
+    showMaskOverlay,
+    activeMaskTarget,
     selectedLayerIds,
     activeToolId,
     toolParams,
@@ -264,23 +337,23 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     queuedStrokes,
     dragStart,
     dragCurrent,
+    hoverCanvasPt,
+    altPressed,
   } = params;
 
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  // 1. Studio dark craft-mat workspace backdrop
+  // 1. Studio dark craft-mat backdrop
   ctx.fillStyle = '#17171a';
   ctx.fillRect(0, 0, cssWidth, cssHeight);
 
-  // Subtle workspace dot grid
   ctx.translate(camera.panX, camera.panY);
   ctx.scale(camera.zoom, camera.zoom);
 
   const cw = doc.canvas.width;
   const ch = doc.canvas.height;
 
-  // Artboard elevation shadow on the craft table
   ctx.save();
   ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
   ctx.shadowBlur = 32;
@@ -289,7 +362,7 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
   ctx.fillRect(0, 0, cw, ch);
   ctx.restore();
 
-  // 2. Artboard clipped region (background + layers)
+  // 2. Artboard clipped region
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, 0, cw, ch);
@@ -303,18 +376,43 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     if (!layer.visible) continue;
     const asset = assets.get(layer.assetId);
     if (!asset) continue;
-    const bitmap = cache.getOrRender(layer, asset, camera.zoom, dpr);
+
+    // Fast A/B GPU live brush composite during active brush stroke
+    const bitmap =
+      liveBrushSession && liveBrushSession.layerId === layer.id
+        ? liveBrushSession.compositeFrame(layer, masks)
+        : cache.getOrRender(layer, asset, masks, camera.zoom, dpr);
+
     if (!bitmap) continue;
     drawLayerBitmap(ctx, layer, bitmap, physicalShadowScale);
   }
+
+  // Optional Ruby Red Mask Overlay on active selected piece
+  if (showMaskOverlay && selectedLayerIds.length > 0 && activeMaskTarget.kind !== 'global') {
+    const primary = doc.layers.find(
+      (l) => l.id === selectedLayerIds[selectedLayerIds.length - 1] && l.visible
+    );
+    if (primary) {
+      if (activeMaskTarget.kind === 'layer-mask' && primary.layerMask) {
+        const mr = masks.get(primary.layerMask.maskId);
+        if (mr) drawRubyMaskOverlay(ctx, primary, mr, primary.layerMask.inverted);
+      } else if (activeMaskTarget.kind === 'adjustment-mask') {
+        const am = (primary.adjustmentMasks ?? []).find((m) => m.id === activeMaskTarget.id);
+        if (am) {
+          const mr = masks.get(am.maskId);
+          if (mr) drawRubyMaskOverlay(ctx, primary, mr, am.inverted);
+        }
+      }
+    }
+  }
+
   ctx.restore();
 
-  // Crisp artboard frame hairline
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
   ctx.lineWidth = 1 / Math.max(0.05, camera.zoom);
   ctx.strokeRect(0, 0, cw, ch);
 
-  // 3. Selection outlines & transform handles (drawn unclipped so handles near edges remain reachable)
+  // 3. Selection outlines & transform handles
   const selectedSet = new Set(selectedLayerIds);
   const selectedLayers = doc.layers.filter((l) => selectedSet.has(l.id) && l.visible);
   const showTransformHandles = activeToolId === 'select-transform' && selectedLayers.length === 1;
@@ -323,7 +421,7 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     drawSelectionGizmo(ctx, layer, camera.zoom, showTransformHandles);
   }
 
-  // 4. Active tool interactive stroke overlay
+  // 4. Active tool overlay (brush ring, rip lines, cutout lasso)
   const activeTool = toolRegistry.get(activeToolId);
   if (activeTool?.renderOverlay) {
     activeTool.renderOverlay({
@@ -334,6 +432,8 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
       queuedStrokes,
       dragStart,
       dragCurrent,
+      hoverCanvasPt,
+      altPressed,
       selectedLayers,
     });
   }
@@ -341,17 +441,14 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
   ctx.restore();
 }
 
-/**
- * Full-resolution offscreen export renderer (up to 4K 4096x4096).
- * Sequential single-scratch-canvas architecture keeps peak RAM <= ~128 MiB regardless of layer count.
- */
 export async function renderFullResolutionExport(params: {
   document: ProjectDocument;
   assets: Map<string, LoadedAssetRuntime>;
+  masks: Map<string, MaskRuntime>;
   maxDimension: number;
   allowTransparency: boolean;
 }): Promise<HTMLCanvasElement> {
-  const { document: doc, assets, maxDimension, allowTransparency } = params;
+  const { document: doc, assets, masks, maxDimension, allowTransparency } = params;
   const cw = doc.canvas.width;
   const ch = doc.canvas.height;
   const safeMax = Math.min(4096, Math.max(256, maxDimension));
@@ -373,7 +470,6 @@ export async function renderFullResolutionExport(params: {
 
   const bgId = doc.canvas.background.pluginId;
   if (bgId === 'transparent' && !allowTransparency) {
-    // JPG does not support alpha; fill warm paper white behind transparent collages
     ctx.fillStyle = '#f5f2eb';
     ctx.fillRect(0, 0, cw, ch);
   } else {
@@ -393,6 +489,7 @@ export async function renderFullResolutionExport(params: {
       const rendered = rasterizeFragmentToCanvas(
         layer,
         asset,
+        masks,
         desiredScale,
         4096,
         scratchCanvas

@@ -1,4 +1,9 @@
-import type { FragmentLayer, Point2D, PolygonWithHoles } from '@core/document/types';
+import {
+  cloneColorAdjustments,
+  type FragmentLayer,
+  type Point2D,
+  type PolygonWithHoles,
+} from '@core/document/types';
 import {
   intersectPolygons,
   MIN_FRAGMENT_AREA_PX2,
@@ -46,8 +51,16 @@ function cloneLayerWithNewMask(
     appearance: {
       ...parent.appearance,
       shadow: { ...parent.appearance.shadow },
-      color: { ...parent.appearance.color },
+      color: cloneColorAdjustments(parent.appearance.color),
     },
+    layerMask: parent.layerMask ? { ...parent.layerMask } : undefined,
+    adjustmentMasks: parent.adjustmentMasks
+      ? parent.adjustmentMasks.map((am, idx) => ({
+          ...am,
+          id: `${am.id}_${options.id}_${idx}`,
+          develop: cloneColorAdjustments(am.develop),
+        }))
+      : [],
   };
 }
 

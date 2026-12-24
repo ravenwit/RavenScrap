@@ -13,6 +13,7 @@ import { postageStampEdgeStyle } from './edge-styles/postageStamp';
 import { wetTearEdgeStyle } from './edge-styles/wetTear';
 import {
   freehandCutTool,
+  maskBrushTool,
   panHandTool,
   ripLineTool,
   selectTransformTool,
@@ -51,6 +52,7 @@ export function registerDefaultPlugins(): void {
   toolRegistry.register(ripLineTool);
   toolRegistry.register(freehandCutTool);
   toolRegistry.register(shapeCutTool);
+  toolRegistry.register(maskBrushTool);
   toolRegistry.register(panHandTool);
 
   // 3. Color Filter Presets

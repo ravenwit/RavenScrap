@@ -1,11 +1,19 @@
-import type { Point2D, Transform2D } from '@core/document/types';
+import type { FragmentLayer, Point2D, Transform2D } from '@core/document/types';
 import { buildPresetShapeLoop, type CutoutMode, type PresetShapeKind } from '@core/geometry/cutAndRip';
+import { canvasToSource } from '@core/geometry/polygon';
+import {
+  stampBrushDabOnMask,
+  stampBrushSegmentOnMask,
+  type BrushStrokeConfig,
+  type BrushStyleId,
+} from '@engine/brush/brushEngine';
 import {
   hitTestGizmoHandles,
   hitTestLayers,
   type GizmoHandleType,
   type ViewportCamera,
 } from '@engine/renderer/compositor';
+import type { MaskRuntime } from '@engine/storage/maskStorage';
 import type { EditorStoreState } from '@ui/store/useEditorStore';
 
 type InteractionMode =
@@ -48,6 +56,15 @@ type InteractionMode =
       kind: 'draw-shape';
       startCanvas: Point2D;
       currentCanvas: Point2D;
+    }
+  | {
+      kind: 'paint-mask';
+      layer: FragmentLayer;
+      mask: MaskRuntime;
+      beforeCanvas: HTMLCanvasElement;
+      config: BrushStrokeConfig;
+      lastSourcePt: Point2D;
+      dabState: { carryDist: number; dabCount: number };
     };
 
 export class WorkspacePointerController {
@@ -78,13 +95,18 @@ export class WorkspacePointerController {
     return [e.clientX - rect.left, e.clientY - rect.top];
   }
 
+  handlePointerLeave(): void {
+    if (this.mode.kind === 'idle') {
+      this.getState().setTransientGesture({ hoverCanvasPt: null });
+    }
+  }
+
   handleWheel(e: WheelEvent, element: HTMLElement): void {
     e.preventDefault();
     const state = this.getState();
     const screenPt = this.getLocalCoords(e, element);
     const { camera } = state;
 
-    // Ctrl+wheel (trackpad pinch on macOS/Windows) or standard mouse wheel zooms around cursor
     const isTrackpadPan = !e.ctrlKey && !e.metaKey && Math.abs(e.deltaX) > 0;
     if (isTrackpadPan) {
       state.setCamera({
@@ -107,7 +129,6 @@ export class WorkspacePointerController {
   }
 
   handlePointerDown(e: PointerEvent, element: HTMLElement): void {
-    // Palm rejection: ignore single-finger touch while Apple Pencil / stylus is actively engaged
     if (e.pointerType === 'pen') {
       this.penActive = true;
     } else if (e.pointerType === 'touch' && this.penActive) {
@@ -120,12 +141,23 @@ export class WorkspacePointerController {
 
     const state = this.getState();
 
-    // Two-finger touch pinch-zoom & pan takes priority seamlessly
+    // Two-finger touch pinch-zoom & pan
     if (this.activePointers.size === 2) {
       const pts = Array.from(this.activePointers.values()).map((v) => v.pt);
       const mid: Point2D = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
       const dist = Math.max(10, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
-      // Cancel any accidental 1-finger stroke that just started milliseconds before finger 2 landed
+
+      // If a 1-finger brush stroke accidentally fired ms before finger 2 touched, revert mask cleanly!
+      if (this.mode.kind === 'paint-mask') {
+        const mCtx = this.mode.mask.canvas.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, this.mode.mask.width, this.mode.mask.height);
+          mCtx.drawImage(this.mode.beforeCanvas, 0, 0);
+          this.mode.mask.version++;
+        }
+        state.liveBrushSession?.dispose();
+      }
+
       state.setTransientGesture({ activeStroke: [], dragStart: null, dragCurrent: null });
       this.mode = {
         kind: 'pinch',
@@ -138,7 +170,6 @@ export class WorkspacePointerController {
 
     if (this.activePointers.size > 2) return;
 
-    // Middle mouse button, Spacebar+drag, or Pan Hand tool
     if (e.button === 1 || this.spacePressed || state.activeToolId === 'pan-hand') {
       this.mode = {
         kind: 'pan',
@@ -151,11 +182,71 @@ export class WorkspacePointerController {
     if (e.button !== 0) return;
 
     const canvasPt = this.screenToCanvas(screenPt);
+    state.setTransientGesture({ hoverCanvasPt: canvasPt, altPressed: e.altKey });
     const isTouch = e.pointerType === 'touch';
     const toolId = state.activeToolId;
 
+    if (toolId === 'mask-brush') {
+      // Target currently selected layer, or auto-select the topmost hit layer under the brush!
+      let targetLayerId =
+        state.selectedLayerIds.length > 0
+          ? state.selectedLayerIds[state.selectedLayerIds.length - 1]
+          : null;
+
+      if (!targetLayerId) {
+        const hit = hitTestLayers(state.document, canvasPt, false);
+        if (hit) {
+          state.selectLayers([hit.id]);
+          targetLayerId = hit.id;
+        }
+      }
+
+      if (!targetLayerId) {
+        state.pushToast('Select or brush over an unlocked photo piece', 'info');
+        return;
+      }
+
+      const sessionInfo = state.beginBrushSession(targetLayerId);
+      if (!sessionInfo) return;
+
+      const { layer, mask, beforeCanvas } = sessionInfo;
+      const brushParams = this.getState().toolParamsById['mask-brush'] ?? {};
+      const sizeCanvas = Number(brushParams.size ?? 72);
+      const scaleAvg = Math.max(0.05, (layer.transform.scaleX + layer.transform.scaleY) * 0.5);
+      const radiusSourcePx = Math.max(1.5, (sizeCanvas * 0.5) / scaleAvg);
+
+      const rawMode = String(brushParams.brushMode ?? 'paint') as 'paint' | 'erase';
+      const effectiveMode: 'paint' | 'erase' = e.altKey
+        ? rawMode === 'paint'
+          ? 'erase'
+          : 'paint'
+        : rawMode;
+
+      const config: BrushStrokeConfig = {
+        style: String(brushParams.brushStyle ?? 'soft-round') as BrushStyleId,
+        radiusSourcePx,
+        hardness: Number(brushParams.hardness ?? 30),
+        flow: Number(brushParams.flow ?? 75) / 100,
+        mode: effectiveMode,
+      };
+
+      const sourcePt = canvasToSource(canvasPt, layer.transform);
+      stampBrushDabOnMask(mask, sourcePt, config, 0);
+      state.notifyBrushDab();
+
+      this.mode = {
+        kind: 'paint-mask',
+        layer,
+        mask,
+        beforeCanvas,
+        config,
+        lastSourcePt: sourcePt,
+        dabState: { carryDist: 0, dabCount: 1 },
+      };
+      return;
+    }
+
     if (toolId === 'select-transform') {
-      // 1. Check transform handles on currently selected single layer first
       if (state.selectedLayerIds.length === 1) {
         const selected = state.document.layers.find(
           (l) => l.id === state.selectedLayerIds[0]
@@ -187,7 +278,6 @@ export class WorkspacePointerController {
         }
       }
 
-      // 2. Hit-test irregular polygon layers top-to-bottom
       const hit = hitTestLayers(state.document, canvasPt, false);
       if (hit) {
         state.selectLayers([hit.id]);
@@ -230,12 +320,17 @@ export class WorkspacePointerController {
   }
 
   handlePointerMove(e: PointerEvent, element: HTMLElement): void {
+    const screenPt = this.getLocalCoords(e, element);
+    const state = this.getState();
+    const canvasPt = this.screenToCanvas(screenPt);
+
+    if (state.activeToolId === 'mask-brush') {
+      state.setTransientGesture({ hoverCanvasPt: canvasPt, altPressed: e.altKey });
+    }
+
     const tracked = this.activePointers.get(e.pointerId);
     if (!tracked) return;
-    const screenPt = this.getLocalCoords(e, element);
     tracked.pt = screenPt;
-
-    const state = this.getState();
 
     if (this.mode.kind === 'pinch' && this.activePointers.size >= 2) {
       const pts = Array.from(this.activePointers.values()).map((v) => v.pt);
@@ -268,7 +363,19 @@ export class WorkspacePointerController {
       return;
     }
 
-    const canvasPt = this.screenToCanvas(screenPt);
+    if (this.mode.kind === 'paint-mask') {
+      const sourcePt = canvasToSource(canvasPt, this.mode.layer.transform);
+      stampBrushSegmentOnMask(
+        this.mode.mask,
+        this.mode.lastSourcePt,
+        sourcePt,
+        this.mode.config,
+        this.mode.dabState
+      );
+      this.mode.lastSourcePt = sourcePt;
+      state.notifyBrushDab();
+      return;
+    }
 
     if (this.mode.kind === 'move-layer') {
       const dx = canvasPt[0] - this.mode.startCanvas[0];
@@ -304,7 +411,7 @@ export class WorkspacePointerController {
         const currentAngle = Math.atan2(dy, dx);
         let nextRot = initialTransform.rotation + (currentAngle - startAngle);
         if (e.shiftKey) {
-          const snap = Math.PI / 12; // 15 degree increments
+          const snap = Math.PI / 12;
           nextRot = Math.round(nextRot / snap) * snap;
         }
         state.updateLayerTransform(
@@ -315,7 +422,6 @@ export class WorkspacePointerController {
         return;
       }
 
-      // Corner resize
       const selectParams = state.toolParamsById['select-transform'] ?? {};
       const lockAspect = e.shiftKey
         ? !Boolean(selectParams.lockAspect ?? true)
@@ -385,6 +491,13 @@ export class WorkspacePointerController {
     }
 
     const state = this.getState();
+
+    if (this.mode.kind === 'paint-mask') {
+      const { mask, beforeCanvas } = this.mode;
+      this.mode = { kind: 'idle' };
+      void state.commitBrushSession(mask, beforeCanvas);
+      return;
+    }
 
     if (this.mode.kind === 'draw-stroke') {
       const pts = this.mode.points;

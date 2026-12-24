@@ -1,9 +1,12 @@
 import { create } from 'zustand';
 import {
   createDefaultAppearance,
+  createDefaultColorAdjustments,
   createDefaultEdgeStyle,
   createEmptyDocument,
   createFullPhotoLayer,
+  normalizeColorAdjustments,
+  type AdjustmentMaskLayer,
   type BlendMode,
   type ColorAdjustments,
   type FragmentLayer,
@@ -35,6 +38,7 @@ import {
   performRipSplit,
   type CutoutMode,
 } from '@core/geometry/cutAndRip';
+import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
 import {
   backgroundRegistry,
   edgeStyleRegistry,
@@ -43,6 +47,7 @@ import {
 } from '@core/registries/registry';
 import {
   FragmentBitmapCache,
+  LiveBrushPreviewSession,
   type LoadedAssetRuntime,
 } from '@engine/renderer/fragmentCache';
 import {
@@ -51,12 +56,22 @@ import {
   type ViewportCamera,
 } from '@engine/renderer/compositor';
 import {
+  computeBlobHash,
   hydrateRuntimeAssetFromBlob,
   loadLastActiveProjectFromDb,
   persistAssetBlob,
   prepareImportedPhoto,
   saveActiveProjectToDb,
 } from '@engine/storage/indexedDbStore';
+import {
+  cloneMaskCanvas,
+  createBlankMaskRuntime,
+  encodeMaskToPngBlob,
+  fillMaskRuntime,
+  hydrateMaskRuntimeFromImage,
+  renderMaskThumbnail,
+  type MaskRuntime,
+} from '@engine/storage/maskStorage';
 import { parseProjectZipArchive } from '@plugins/exporters/exporters';
 
 export interface ToastNotice {
@@ -65,31 +80,48 @@ export interface ToastNotice {
   tone: 'info' | 'success' | 'warning';
 }
 
+export type ActiveMaskTarget =
+  | { kind: 'global' }
+  | { kind: 'layer-mask' }
+  | { kind: 'adjustment-mask'; id: string };
+
+export type InspectorTabId = 'craft' | 'develop' | 'masks';
+
 export interface EditorStoreState {
   document: ProjectDocument;
   history: HistoryState;
   assets: Map<string, LoadedAssetRuntime>;
+  masks: Map<string, MaskRuntime>;
   fragmentCache: FragmentBitmapCache;
 
   selectedLayerIds: string[];
   activeToolId: string;
   toolParamsById: Record<string, Record<string, unknown>>;
+  inspectorTab: InspectorTabId;
+
+  // Masking & Brush workflow state
+  activeMaskTarget: ActiveMaskTarget;
+  showMaskOverlay: boolean;
+  liveBrushSession: LiveBrushPreviewSession | null;
+  brushRenderTick: number;
 
   camera: ViewportCamera;
   viewportSize: { width: number; height: number };
 
-  // Interactive stroke/gesture transient state (not saved in Undo history)
+  // Interactive stroke/gesture transient state
   activeStroke: Point2D[];
   queuedRipStrokes: Point2D[][];
   dragStart: Point2D | null;
   dragCurrent: Point2D | null;
+  hoverCanvasPt: Point2D | null;
+  altPressed: boolean;
 
   isExportModalOpen: boolean;
   isBusy: boolean;
   autoSaveStatus: 'saved' | 'saving' | 'error';
   toasts: ToastNotice[];
 
-  // Actions
+  // Lifecycle & workspace
   initWorkspace: () => Promise<void>;
   pushToast: (message: string, tone?: ToastNotice['tone']) => void;
   dismissToast: (id: string) => void;
@@ -98,8 +130,11 @@ export interface EditorStoreState {
   setCamera: (camera: Partial<ViewportCamera>) => void;
   fitCanvasToViewport: (viewportW?: number, viewportH?: number) => void;
 
+  setInspectorTab: (tab: InspectorTabId) => void;
   setActiveTool: (toolId: string) => void;
   setToolParam: (toolId: string, key: string, value: unknown) => void;
+  adjustBrushSize: (deltaFactor: number) => void;
+  toggleBrushPaintErase: () => void;
 
   selectLayers: (ids: string[]) => void;
   dispatchCommand: (cmd: DocumentCommand) => void;
@@ -135,11 +170,54 @@ export interface EditorStoreState {
     patch: Partial<ShadowConfig>,
     coalesceKey?: string
   ) => void;
+
+  /**
+   * Unified Develop updater: modifies EITHER the selected layer's global `appearance.color`
+   * OR the currently selected Local Adjustment Mask's `develop` settings!
+   */
+  updateActiveDevelop: (
+    layerId: string,
+    updater: (prev: ColorAdjustments) => ColorAdjustments,
+    label?: string,
+    coalesceKey?: string
+  ) => void;
   setLayerColor: (
     layerId: string,
     patch: Partial<ColorAdjustments>,
     coalesceKey?: string
   ) => void;
+
+  // Masking & Brush operations
+  setActiveMaskTarget: (target: ActiveMaskTarget) => void;
+  setShowMaskOverlay: (show: boolean) => void;
+  toggleMaskOverlay: () => void;
+  ensureLayerTransparencyMask: (layerId: string) => MaskRuntime | null;
+  removeLayerTransparencyMask: (layerId: string) => void;
+  updateLayerTransparencyMaskProps: (
+    layerId: string,
+    patch: Partial<{ enabled: boolean; inverted: boolean; feather: number }>,
+    coalesceKey?: string
+  ) => void;
+  addAdjustmentMask: (layerId: string, name?: string) => AdjustmentMaskLayer | null;
+  removeAdjustmentMask: (layerId: string, adjMaskId: string) => void;
+  updateAdjustmentMaskProps: (
+    layerId: string,
+    adjMaskId: string,
+    patch: Partial<Pick<AdjustmentMaskLayer, 'name' | 'enabled' | 'inverted' | 'opacity' | 'feather'>>,
+    coalesceKey?: string
+  ) => void;
+  fillOrClearMask: (maskId: string, fillWhite: boolean) => void;
+
+  beginBrushSession: (layerId: string) => {
+    layer: FragmentLayer;
+    mask: MaskRuntime;
+    beforeCanvas: HTMLCanvasElement;
+  } | null;
+  notifyBrushDab: () => void;
+  commitBrushSession: (
+    mask: MaskRuntime,
+    beforeCanvas: HTMLCanvasElement
+  ) => Promise<void>;
 
   toggleLayerVisibility: (layerId: string) => void;
   toggleLayerLock: (layerId: string) => void;
@@ -163,6 +241,8 @@ export interface EditorStoreState {
     queuedRipStrokes?: Point2D[][];
     dragStart?: Point2D | null;
     dragCurrent?: Point2D | null;
+    hoverCanvasPt?: Point2D | null;
+    altPressed?: boolean;
   }) => void;
   applyClosedLoopCut: (canvasLoop: Point2D[], mode: CutoutMode) => void;
   applyRipStrokes: (strokes: Point2D[][]) => void;
@@ -204,6 +284,107 @@ function buildInitialToolParams(): Record<string, Record<string, unknown>> {
   return out;
 }
 
+function normalizeRestoredDocument(doc: ProjectDocument): ProjectDocument {
+  return {
+    ...doc,
+    layers: doc.layers.map((l) => ({
+      ...l,
+      appearance: {
+        ...l.appearance,
+        color: normalizeColorAdjustments(l.appearance?.color),
+      },
+      adjustmentMasks: (l.adjustmentMasks ?? []).map((am) => ({
+        ...am,
+        develop: normalizeColorAdjustments(am.develop),
+      })),
+    })),
+  };
+}
+
+async function hydrateMasksFromLoadedAssets(
+  doc: ProjectDocument,
+  runtimes: Map<string, LoadedAssetRuntime>
+): Promise<Map<string, MaskRuntime>> {
+  const maskMap = new Map<string, MaskRuntime>();
+
+  // Determine parent photo natural dimensions for each maskId
+  const maskParentDims = new Map<string, { w: number; h: number }>();
+  for (const layer of doc.layers) {
+    const parentAsset = doc.assets[layer.assetId];
+    if (!parentAsset) continue;
+    if (layer.layerMask) {
+      maskParentDims.set(layer.layerMask.maskId, {
+        w: parentAsset.width,
+        h: parentAsset.height,
+      });
+    }
+    for (const am of layer.adjustmentMasks ?? []) {
+      maskParentDims.set(am.maskId, {
+        w: parentAsset.width,
+        h: parentAsset.height,
+      });
+    }
+  }
+
+  for (const [assetId, meta] of Object.entries(doc.assets)) {
+    if (!meta.isMaskAsset && !maskParentDims.has(assetId)) continue;
+    const runtime = runtimes.get(assetId);
+    if (!runtime) continue;
+    const dims = maskParentDims.get(assetId) ?? { w: meta.width, h: meta.height };
+    const mr = await hydrateMaskRuntimeFromImage(assetId, runtime.image, dims.w, dims.h);
+    maskMap.set(assetId, mr);
+  }
+
+  return maskMap;
+}
+
+async function persistMaskRuntimeAsAsset(
+  mask: MaskRuntime,
+  getState: () => EditorStoreState,
+  setState: (partial: Partial<EditorStoreState> | ((s: EditorStoreState) => Partial<EditorStoreState>)) => void
+): Promise<void> {
+  try {
+    const blob = await encodeMaskToPngBlob(mask);
+    const hash = await computeBlobHash(blob);
+    const meta: ImageAssetMeta = {
+      id: mask.id,
+      name: `Mask ${mask.id}`,
+      mimeType: 'image/png',
+      width: mask.width,
+      height: mask.height,
+      hash,
+      isMaskAsset: true,
+    };
+    await persistAssetBlob(hash, 'image/png', blob);
+    const runtime = await hydrateRuntimeAssetFromBlob(meta, blob);
+
+    setState((s) => {
+      const nextAssets = new Map(s.assets);
+      const prev = nextAssets.get(mask.id);
+      if (prev) URL.revokeObjectURL(prev.objectUrl);
+      nextAssets.set(mask.id, runtime);
+      return {
+        assets: nextAssets,
+        document: {
+          ...s.document,
+          assets: {
+            ...s.document.assets,
+            [mask.id]: meta,
+          },
+        },
+      };
+    });
+
+    scheduleAutoSave(
+      () => getState().document,
+      (st) => setState({ autoSaveStatus: st }),
+      (msg) => getState().pushToast(msg, 'warning')
+    );
+  } catch {
+    // Non-fatal in low-quota environments
+  }
+}
+
 async function createSamplePhotoBlob(
   theme: 'sunset' | 'botanical' | 'city'
 ): Promise<{ blob: Blob; name: string }> {
@@ -221,13 +402,11 @@ async function createSamplePhotoBlob(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 1200, 900);
 
-    // Glowing sun
     ctx.fillStyle = '#fef08a';
     ctx.beginPath();
     ctx.arc(620, 470, 145, 0, Math.PI * 2);
     ctx.fill();
 
-    // Layered mountain ridges
     const ridges = [
       { y: 540, color: '#4c1d95', amp: 95, phase: 0.4 },
       { y: 650, color: '#311042', amp: 70, phase: 1.9 },
@@ -257,7 +436,7 @@ async function createSamplePhotoBlob(
     ctx.fillRect(0, 0, 1200, 900);
 
     for (let i = 0; i < 9; i++) {
-      const cx = 160 + (i % 3) * 420 + (i * 37) % 80;
+      const cx = 160 + (i % 3) * 420 + ((i * 37) % 80);
       const cy = 180 + Math.floor(i / 3) * 280;
       ctx.save();
       ctx.translate(cx, cy);
@@ -283,7 +462,6 @@ async function createSamplePhotoBlob(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 1200, 900);
 
-    // Warm Mediterranean terracotta & cobalt architecture blocks
     const blocks = [
       { x: 80, y: 310, w: 340, h: 590, c: '#ea580c' },
       { x: 370, y: 210, w: 360, h: 690, c: '#f59e0b' },
@@ -321,11 +499,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   document: createEmptyDocument(),
   history: createHistoryState(60),
   assets: new Map(),
+  masks: new Map(),
   fragmentCache: new FragmentBitmapCache(),
 
   selectedLayerIds: [],
   activeToolId: 'select-transform',
   toolParamsById: {},
+  inspectorTab: 'craft',
+
+  activeMaskTarget: { kind: 'global' },
+  showMaskOverlay: false,
+  liveBrushSession: null,
+  brushRenderTick: 0,
 
   camera: { panX: 80, panY: 60, zoom: 0.48 },
   viewportSize: { width: 1000, height: 750 },
@@ -334,6 +519,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   queuedRipStrokes: [],
   dragStart: null,
   dragCurrent: null,
+  hoverCanvasPt: null,
+  altPressed: false,
 
   isExportModalOpen: false,
   isBusy: false,
@@ -345,17 +532,20 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     try {
       const restored = await loadLastActiveProjectFromDb();
       if (restored && restored.document) {
+        const normDoc = normalizeRestoredDocument(restored.document);
+        const maskMap = await hydrateMasksFromLoadedAssets(normDoc, restored.runtimes);
         set({
-          document: restored.document,
+          document: normDoc,
           assets: restored.runtimes,
+          masks: maskMap,
           selectedLayerIds:
-            restored.document.layers.length > 0
-              ? [restored.document.layers[restored.document.layers.length - 1].id]
+            normDoc.layers.length > 0
+              ? [normDoc.layers[normDoc.layers.length - 1].id]
               : [],
         });
         get().fitCanvasToViewport();
-        if (restored.document.layers.length > 0) {
-          get().pushToast('Restored your last local collage project', 'info');
+        if (normDoc.layers.length > 0) {
+          get().pushToast('Restored your last local RavenScrap project', 'info');
         }
       }
     } catch {
@@ -408,6 +598,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set({ camera: { panX, panY, zoom } });
   },
 
+  setInspectorTab(tab) {
+    set({ inspectorTab: tab });
+  },
+
   setActiveTool(toolId) {
     const toolMap = get().toolParamsById;
     const tool = toolRegistry.get(toolId);
@@ -415,14 +609,15 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       tool && !toolMap[toolId]
         ? { ...toolMap, [toolId]: getDefaultParams(tool.paramsSchema) }
         : toolMap;
-    set({
+    set((s) => ({
       activeToolId: toolId,
       toolParamsById: updatedMap,
+      inspectorTab: toolId === 'mask-brush' ? 'masks' : s.inspectorTab,
       activeStroke: [],
       queuedRipStrokes: [],
       dragStart: null,
       dragCurrent: null,
-    });
+    }));
   },
 
   setToolParam(toolId, key, value) {
@@ -437,8 +632,27 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }));
   },
 
+  adjustBrushSize(deltaFactor) {
+    const params = get().toolParamsById['mask-brush'] ?? {};
+    const cur = Number(params.size ?? 72);
+    const next = Math.min(400, Math.max(6, Math.round(cur * deltaFactor)));
+    get().setToolParam('mask-brush', 'size', next);
+  },
+
+  toggleBrushPaintErase() {
+    const params = get().toolParamsById['mask-brush'] ?? {};
+    const cur = String(params.brushMode ?? 'paint');
+    get().setToolParam('mask-brush', 'brushMode', cur === 'paint' ? 'erase' : 'paint');
+  },
+
   selectLayers(ids) {
-    set({ selectedLayerIds: ids });
+    const prevPrimary = get().selectedLayerIds[get().selectedLayerIds.length - 1];
+    const nextPrimary = ids[ids.length - 1];
+    set((s) => ({
+      selectedLayerIds: ids,
+      activeMaskTarget:
+        prevPrimary === nextPrimary ? s.activeMaskTarget : { kind: 'global' },
+    }));
   },
 
   dispatchCommand(cmd) {
@@ -469,6 +683,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set((s) => ({
       document: res.doc,
       history: res.history,
+      brushRenderTick: s.brushRenderTick + 1,
       selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
     }));
     scheduleAutoSave(
@@ -482,10 +697,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const { document: doc, history } = get();
     const res = redoCommand(doc, history);
     if (!res.redone) return;
-    set({
+    set((s) => ({
       document: res.doc,
       history: res.history,
-    });
+      brushRenderTick: s.brushRenderTick + 1,
+    }));
     scheduleAutoSave(
       () => get().document,
       (st) => set({ autoSaveStatus: st }),
@@ -515,7 +731,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         nextAssetsMap.set(prepared.meta.id, prepared.runtime);
         newMetas.push(prepared.meta);
 
-        // Persist deduplicated asset blob immediately
         try {
           await persistAssetBlob(
             prepared.meta.hash,
@@ -546,6 +761,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       get().dispatchCommand(cmd);
       set({
         selectedLayerIds: newLayers.length > 0 ? [newLayers[newLayers.length - 1].id] : [],
+        activeMaskTarget: { kind: 'global' },
       });
 
       if (downscaledCount > 0) {
@@ -596,7 +812,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set({
       document: fresh,
       history: createHistoryState(60),
+      masks: new Map(),
       selectedLayerIds: [],
+      activeMaskTarget: { kind: 'global' },
       activeStroke: [],
       queuedRipStrokes: [],
     });
@@ -611,7 +829,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   async importProjectArchive(file) {
     set({ isBusy: true });
     try {
-      const { document: importedDoc, assetBlobs } = await parseProjectZipArchive(file);
+      const { document: rawDoc, assetBlobs } = await parseProjectZipArchive(file);
+      const importedDoc = normalizeRestoredDocument(rawDoc);
       const nextRuntimes = new Map<string, LoadedAssetRuntime>();
 
       for (const [assetId, meta] of Object.entries(importedDoc.assets)) {
@@ -626,15 +845,19 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         }
       }
 
+      const maskMap = await hydrateMasksFromLoadedAssets(importedDoc, nextRuntimes);
+
       get().fragmentCache.clear();
       set({
         document: importedDoc,
         history: createHistoryState(60),
         assets: nextRuntimes,
+        masks: maskMap,
         selectedLayerIds:
           importedDoc.layers.length > 0
             ? [importedDoc.layers[importedDoc.layers.length - 1].id]
             : [],
+        activeMaskTarget: { kind: 'global' },
         activeStroke: [],
         queuedRipStrokes: [],
       });
@@ -817,8 +1040,30 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     );
   },
 
-  setLayerColor(layerId, patch, coalesceKey) {
-    const doc = get().document;
+  updateActiveDevelop(layerId, updater, label = 'Adjust Develop', coalesceKey) {
+    const { document: doc, activeMaskTarget } = get();
+
+    if (activeMaskTarget.kind === 'adjustment-mask') {
+      const maskId = activeMaskTarget.id;
+      get().dispatchCommand(
+        createUpdateLayerCommand(
+          doc,
+          layerId,
+          (l) => ({
+            ...l,
+            adjustmentMasks: (l.adjustmentMasks ?? []).map((am) =>
+              am.id === maskId
+                ? { ...am, develop: updater(normalizeColorAdjustments(am.develop)) }
+                : am
+            ),
+          }),
+          `${label} (Mask)`,
+          coalesceKey ? `${coalesceKey}:mask:${maskId}` : undefined
+        )
+      );
+      return;
+    }
+
     get().dispatchCommand(
       createUpdateLayerCommand(
         doc,
@@ -827,13 +1072,351 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           ...l,
           appearance: {
             ...l.appearance,
-            color: { ...l.appearance.color, ...patch },
+            color: updater(normalizeColorAdjustments(l.appearance.color)),
           },
         }),
-        'Adjust Color Tone',
+        label,
         coalesceKey
       )
     );
+  },
+
+  setLayerColor(layerId, patch, coalesceKey) {
+    get().updateActiveDevelop(
+      layerId,
+      (prev) => normalizeColorAdjustments({ ...prev, ...patch }),
+      'Adjust Color Tone',
+      coalesceKey
+    );
+  },
+
+  // --- Masking & Brush Workflow ---
+
+  setActiveMaskTarget(target) {
+    set({ activeMaskTarget: target });
+    if (target.kind === 'layer-mask') {
+      // Layer transparency mask starts white (visible), so erasing hides/blends parts intuitively
+      get().setToolParam('mask-brush', 'brushMode', 'erase');
+    } else if (target.kind === 'adjustment-mask') {
+      // Local adjustment mask starts black (empty), so painting reveals the adjustment
+      get().setToolParam('mask-brush', 'brushMode', 'paint');
+    }
+  },
+
+  setShowMaskOverlay(show) {
+    set({ showMaskOverlay: show });
+  },
+
+  toggleMaskOverlay() {
+    set((s) => ({ showMaskOverlay: !s.showMaskOverlay }));
+  },
+
+  ensureLayerTransparencyMask(layerId) {
+    const { document: doc, assets, masks } = get();
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer) return null;
+
+    if (layer.layerMask) {
+      const existing = masks.get(layer.layerMask.maskId);
+      if (existing) {
+        get().setActiveMaskTarget({ kind: 'layer-mask' });
+        get().setActiveTool('mask-brush');
+        return existing;
+      }
+    }
+
+    const parentAsset = assets.get(layer.assetId);
+    const srcW = parentAsset?.width ?? doc.assets[layer.assetId]?.width ?? 1024;
+    const srcH = parentAsset?.height ?? doc.assets[layer.assetId]?.height ?? 1024;
+    const maskId = `mask_lm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const mr = createBlankMaskRuntime({
+      id: maskId,
+      sourceWidth: srcW,
+      sourceHeight: srcH,
+      fillWhite: true, // 100% visible initially; brush with '-' erases non-destructively!
+    });
+
+    const nextMasks = new Map(masks);
+    nextMasks.set(maskId, mr);
+    set({ masks: nextMasks });
+
+    get().dispatchCommand(
+      createUpdateLayerCommand(
+        doc,
+        layerId,
+        (l) => ({
+          ...l,
+          layerMask: {
+            maskId,
+            enabled: true,
+            inverted: false,
+            feather: 0,
+          },
+        }),
+        'Add Layer Transparency Mask'
+      )
+    );
+
+    get().setActiveMaskTarget({ kind: 'layer-mask' });
+    get().setActiveTool('mask-brush');
+    void persistMaskRuntimeAsAsset(mr, get, set);
+    return mr;
+  },
+
+  removeLayerTransparencyMask(layerId) {
+    const doc = get().document;
+    get().dispatchCommand(
+      createUpdateLayerCommand(
+        doc,
+        layerId,
+        (l) => ({ ...l, layerMask: undefined }),
+        'Delete Layer Mask'
+      )
+    );
+    if (get().activeMaskTarget.kind === 'layer-mask') {
+      set({ activeMaskTarget: { kind: 'global' } });
+    }
+  },
+
+  updateLayerTransparencyMaskProps(layerId, patch, coalesceKey) {
+    const doc = get().document;
+    get().dispatchCommand(
+      createUpdateLayerCommand(
+        doc,
+        layerId,
+        (l) =>
+          l.layerMask
+            ? { ...l, layerMask: { ...l.layerMask, ...patch } }
+            : l,
+        'Update Layer Mask',
+        coalesceKey
+      )
+    );
+  },
+
+  addAdjustmentMask(layerId, name) {
+    const { document: doc, assets, masks } = get();
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer) return null;
+
+    const parentAsset = assets.get(layer.assetId);
+    const srcW = parentAsset?.width ?? doc.assets[layer.assetId]?.width ?? 1024;
+    const srcH = parentAsset?.height ?? doc.assets[layer.assetId]?.height ?? 1024;
+
+    const count = (layer.adjustmentMasks ?? []).length + 1;
+    const adjId = `adj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const maskId = `mask_${adjId}`;
+
+    const mr = createBlankMaskRuntime({
+      id: maskId,
+      sourceWidth: srcW,
+      sourceHeight: srcH,
+      fillWhite: false, // Empty black mask ready to brush onto!
+    });
+
+    const nextMasks = new Map(masks);
+    nextMasks.set(maskId, mr);
+
+    const newAdj: AdjustmentMaskLayer = {
+      id: adjId,
+      name: name ?? `Mask ${count}`,
+      maskId,
+      enabled: true,
+      inverted: false,
+      opacity: 1,
+      feather: 0,
+      develop: createDefaultColorAdjustments(),
+    };
+
+    // Smart UX: show Ruby Overlay automatically when creating a fresh neutral adjustment mask
+    // so the user immediately sees their brush strokes on the photo!
+    set({ masks: nextMasks, showMaskOverlay: true });
+
+    get().dispatchCommand(
+      createUpdateLayerCommand(
+        doc,
+        layerId,
+        (l) => ({
+          ...l,
+          adjustmentMasks: [...(l.adjustmentMasks ?? []), newAdj],
+        }),
+        `Add ${newAdj.name}`
+      )
+    );
+
+    get().setActiveMaskTarget({ kind: 'adjustment-mask', id: adjId });
+    get().setActiveTool('mask-brush');
+    void persistMaskRuntimeAsAsset(mr, get, set);
+    return newAdj;
+  },
+
+  removeAdjustmentMask(layerId, adjMaskId) {
+    const doc = get().document;
+    get().dispatchCommand(
+      createUpdateLayerCommand(
+        doc,
+        layerId,
+        (l) => ({
+          ...l,
+          adjustmentMasks: (l.adjustmentMasks ?? []).filter((m) => m.id !== adjMaskId),
+        }),
+        'Delete Adjustment Mask'
+      )
+    );
+    const curTarget = get().activeMaskTarget;
+    if (curTarget.kind === 'adjustment-mask' && curTarget.id === adjMaskId) {
+      set({ activeMaskTarget: { kind: 'global' } });
+    }
+  },
+
+  updateAdjustmentMaskProps(layerId, adjMaskId, patch, coalesceKey) {
+    const doc = get().document;
+    get().dispatchCommand(
+      createUpdateLayerCommand(
+        doc,
+        layerId,
+        (l) => ({
+          ...l,
+          adjustmentMasks: (l.adjustmentMasks ?? []).map((am) =>
+            am.id === adjMaskId ? { ...am, ...patch } : am
+          ),
+        }),
+        'Update Adjustment Mask',
+        coalesceKey
+      )
+    );
+  },
+
+  fillOrClearMask(maskId, fillWhite) {
+    const mr = get().masks.get(maskId);
+    if (!mr) return;
+    const beforeCanvas = cloneMaskCanvas(mr.canvas);
+    fillMaskRuntime(mr, fillWhite);
+    void get().commitBrushSession(mr, beforeCanvas);
+  },
+
+  beginBrushSession(layerId) {
+    const state = get();
+    let layer = state.document.layers.find((l) => l.id === layerId);
+    if (!layer || layer.locked || !layer.visible) return null;
+
+    let target = state.activeMaskTarget;
+
+    // Smart auto-target: if user starts brushing while on 'global', either select the last
+    // adjustment mask / layer mask, or create "Mask 1" automatically!
+    if (target.kind === 'global') {
+      const existingAdj = layer.adjustmentMasks ?? [];
+      if (existingAdj.length > 0) {
+        target = { kind: 'adjustment-mask', id: existingAdj[existingAdj.length - 1].id };
+        state.setActiveMaskTarget(target);
+      } else if (layer.layerMask) {
+        target = { kind: 'layer-mask' };
+        state.setActiveMaskTarget(target);
+      } else {
+        const created = state.addAdjustmentMask(layerId);
+        if (!created) return null;
+        target = { kind: 'adjustment-mask', id: created.id };
+        layer = get().document.layers.find((l) => l.id === layerId)!;
+      }
+    }
+
+    const latestMasks = get().masks;
+    let maskRuntime: MaskRuntime | undefined;
+
+    if (target.kind === 'layer-mask') {
+      if (!layer.layerMask) {
+        maskRuntime = state.ensureLayerTransparencyMask(layerId) ?? undefined;
+        layer = get().document.layers.find((l) => l.id === layerId)!;
+      } else {
+        maskRuntime = latestMasks.get(layer.layerMask.maskId);
+      }
+    } else if (target.kind === 'adjustment-mask') {
+      const am = (layer.adjustmentMasks ?? []).find((m) => m.id === target.id);
+      if (am) {
+        maskRuntime = latestMasks.get(am.maskId);
+        if (isNeutralDevelopSettings(am.develop) && !get().showMaskOverlay) {
+          set({ showMaskOverlay: true });
+        }
+      }
+    }
+
+    if (!maskRuntime) return null;
+    const asset = get().assets.get(layer.assetId);
+    if (!asset) return null;
+
+    const beforeCanvas = cloneMaskCanvas(maskRuntime.canvas);
+
+    try {
+      const dpr = typeof window !== 'undefined' ? Math.min(2.5, window.devicePixelRatio || 1) : 1;
+      const session = new LiveBrushPreviewSession({
+        layer,
+        asset,
+        masks: get().masks,
+        targetKind: target.kind === 'layer-mask' ? 'layer-mask' : 'adjustment-mask',
+        adjustmentMaskId: target.kind === 'adjustment-mask' ? target.id : undefined,
+        viewportZoom: get().camera.zoom,
+        dpr,
+      });
+      set({ liveBrushSession: session });
+    } catch {
+      set({ liveBrushSession: null });
+    }
+
+    return { layer, mask: maskRuntime, beforeCanvas };
+  },
+
+  notifyBrushDab() {
+    set((s) => ({ brushRenderTick: s.brushRenderTick + 1 }));
+  },
+
+  async commitBrushSession(mask, beforeCanvas) {
+    const activeSession = get().liveBrushSession;
+    if (activeSession) {
+      activeSession.dispose();
+      set({ liveBrushSession: null });
+    }
+
+    mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+    const afterCanvas = cloneMaskCanvas(mask.canvas);
+
+    const restoreCanvasToMask = (snap: HTMLCanvasElement) => {
+      const ctx = mask.canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, mask.width, mask.height);
+      ctx.drawImage(snap, 0, 0);
+      mask.version++;
+      mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+      void persistMaskRuntimeAsAsset(mask, get, set);
+    };
+
+    const brushCmd: DocumentCommand = {
+      id: `brush_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      label: 'Paint Brush Mask',
+      timestamp: Date.now(),
+      execute(doc) {
+        restoreCanvasToMask(afterCanvas);
+        return { ...doc, updatedAt: Date.now() };
+      },
+      undo(doc) {
+        restoreCanvasToMask(beforeCanvas);
+        return { ...doc, updatedAt: Date.now() };
+      },
+    };
+
+    // Push into Undo history cleanly (afterCanvas is already on mask, so record + persist!)
+    const { document: doc, history } = get();
+    const nextPast = [...history.past, brushCmd];
+    if (nextPast.length > history.maxSteps) {
+      nextPast.splice(0, nextPast.length - history.maxSteps);
+    }
+    set((s) => ({
+      history: { ...history, past: nextPast, future: [] },
+      brushRenderTick: s.brushRenderTick + 1,
+      document: { ...doc, updatedAt: Date.now() },
+    }));
+
+    await persistMaskRuntimeAsAsset(mask, get, set);
   },
 
   toggleLayerVisibility(layerId) {
@@ -873,7 +1456,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const targetId = selectedLayerIds[selectedLayerIds.length - 1];
     const newId = `layer_dup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     get().dispatchCommand(createDuplicateLayerCommand(doc, targetId, newId));
-    set({ selectedLayerIds: [newId] });
+    set({ selectedLayerIds: [newId], activeMaskTarget: { kind: 'global' } });
   },
 
   deleteSelectedLayers() {
@@ -945,13 +1528,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const { document: doc, selectedLayerIds, camera } = get();
     if (canvasLoop.length < 3) return;
 
-    // Target either currently selected unlocked layer(s), or auto-pick topmost layer hit by loop centroid/points
     let candidateLayers = doc.layers.filter(
       (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
     );
 
     if (candidateLayers.length === 0) {
-      // Sample loop points + midpoint to find the topmost hit layer
       const midX = canvasLoop.reduce((s, p) => s + p[0], 0) / canvasLoop.length;
       const midY = canvasLoop.reduce((s, p) => s + p[1], 0) / canvasLoop.length;
       const hit =
@@ -969,7 +1550,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const eps = 1.4 / Math.max(0.1, camera.zoom);
     let anyCut = false;
     let workingLayers = doc.layers.slice();
-    let newSelection: string[] = [];
+    const newSelection: string[] = [];
 
     for (const target of candidateLayers) {
       const idx = workingLayers.findIndex((l) => l.id === target.id);
@@ -1003,7 +1584,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         afterDoc: { ...doc, layers: workingLayers },
       })
     );
-    set({ selectedLayerIds: newSelection });
+    set({ selectedLayerIds: newSelection, activeMaskTarget: { kind: 'global' } });
   },
 
   applyRipStrokes(strokes) {
@@ -1023,11 +1604,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       const selectedUnlocked = doc.layers.filter(
         (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
       );
-      // Verify if any stroke actually crosses a selected layer; if not, fall back to topmost hit layer along stroke!
       if (selectedUnlocked.length > 0) {
         targets = selectedUnlocked;
       }
-      // Also find topmost layer touched along the stroke points if nothing selected
       if (targets.length === 0) {
         for (const stroke of strokes) {
           for (let i = 0; i < stroke.length; i += Math.max(1, Math.floor(stroke.length / 16))) {
@@ -1073,7 +1652,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
     let didSplit = trySplitTargets(targets);
 
-    // Friendly UX fallback: if user had Piece A selected, but drew a rip line across Piece B, auto-target Piece B!
     if (!didSplit && scope !== 'all-hit') {
       const otherUnlocked = doc.layers
         .slice()
@@ -1102,7 +1680,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         afterDoc: { ...doc, layers: workingLayers },
       })
     );
-    set({ selectedLayerIds: nextSelected });
+    set({ selectedLayerIds: nextSelected, activeMaskTarget: { kind: 'global' } });
     get().pushToast(`Ripped into ${totalFragmentsCreated} movable fragments`, 'success');
   },
 
@@ -1122,10 +1700,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   async renderExportCanvas(maxDimension, allowTransparency) {
-    const { document: doc, assets } = get();
+    const { document: doc, assets, masks } = get();
     return renderFullResolutionExport({
       document: doc,
       assets,
+      masks,
       maxDimension,
       allowTransparency,
     });

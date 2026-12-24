@@ -3,6 +3,7 @@ import {
   Hand,
   Lasso,
   MousePointer2,
+  Paintbrush,
   Scissors,
   Shapes,
   type LucideIcon,
@@ -15,6 +16,7 @@ const ICON_MAP: Record<string, LucideIcon> = {
   Scissors,
   Lasso,
   Shapes,
+  Paintbrush,
   Hand,
 };
 

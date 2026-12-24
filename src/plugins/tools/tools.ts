@@ -206,6 +206,125 @@ export const shapeCutTool: ToolPlugin = {
   },
 };
 
+export const maskBrushTool: ToolPlugin = {
+  id: 'mask-brush',
+  name: 'Mask & Brush',
+  shortLabel: 'Brush',
+  description:
+    'Paint Layer Transparency Masks or Local Adjustment Masks using 5 craft & studio brush styles. Hold Alt/Option to erase; [ and ] resize.',
+  iconName: 'Paintbrush',
+  shortcut: 'B',
+  cursor: 'none',
+  paramsSchema: [
+    {
+      key: 'brushMode',
+      label: 'Stroke Mode (X to toggle)',
+      type: 'select',
+      defaultValue: 'paint',
+      options: [
+        { label: 'Paint / Reveal (+)', value: 'paint' },
+        { label: 'Erase / Subtract (-)', value: 'erase' },
+      ],
+    },
+    {
+      key: 'brushStyle',
+      label: 'Brush Tip Style',
+      type: 'select',
+      defaultValue: 'soft-round',
+      options: [
+        { label: 'Soft Airbrush', value: 'soft-round' },
+        { label: 'Hard Studio Round', value: 'hard-round' },
+        { label: 'Chalk / Charcoal Tooth', value: 'chalk' },
+        { label: 'Watercolor Wash', value: 'watercolor' },
+        { label: 'Stipple / Splatter', value: 'stipple' },
+      ],
+    },
+    {
+      key: 'size',
+      label: 'Brush Size ([ / ])',
+      type: 'number',
+      defaultValue: 72,
+      min: 6,
+      max: 400,
+      step: 2,
+      unit: 'px',
+    },
+    {
+      key: 'hardness',
+      label: 'Hardness / Edge',
+      type: 'number',
+      defaultValue: 30,
+      min: 0,
+      max: 100,
+      step: 5,
+      unit: '%',
+    },
+    {
+      key: 'flow',
+      label: 'Flow / Strength',
+      type: 'number',
+      defaultValue: 75,
+      min: 5,
+      max: 100,
+      step: 5,
+      unit: '%',
+    },
+  ],
+  renderOverlay(overlay: ToolOverlayContext) {
+    const pt = overlay.hoverCanvasPt;
+    if (!pt) return;
+    const inv = 1 / Math.max(0.05, overlay.viewportZoom);
+    const sizeCanvas = Number(overlay.toolParams.size ?? 72);
+    const radius = Math.max(2 * inv, sizeCanvas * 0.5);
+    const hardness = Number(overlay.toolParams.hardness ?? 30) / 100;
+    const rawMode = String(overlay.toolParams.brushMode ?? 'paint');
+    const isErase = overlay.altPressed ? rawMode === 'paint' : rawMode === 'erase';
+
+    const { ctx } = overlay;
+    ctx.save();
+
+    // Outer contrast shadow ring
+    ctx.beginPath();
+    ctx.arc(pt[0], pt[1], radius, 0, Math.PI * 2);
+    ctx.lineWidth = 2.4 * inv;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.stroke();
+
+    // Main outer brush boundary
+    ctx.beginPath();
+    ctx.arc(pt[0], pt[1], radius, 0, Math.PI * 2);
+    ctx.lineWidth = 1.3 * inv;
+    ctx.strokeStyle = isErase ? '#f87171' : '#f8fafc';
+    ctx.stroke();
+
+    // Inner hardness feather ring
+    if (hardness > 0.08 && hardness < 0.94) {
+      ctx.beginPath();
+      ctx.arc(pt[0], pt[1], radius * hardness, 0, Math.PI * 2);
+      ctx.lineWidth = 1 * inv;
+      ctx.setLineDash([3 * inv, 3 * inv]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Center + or - indicator
+    const cross = Math.min(4.5 * inv, radius * 0.4);
+    ctx.beginPath();
+    ctx.moveTo(pt[0] - cross, pt[1]);
+    ctx.lineTo(pt[0] + cross, pt[1]);
+    if (!isErase) {
+      ctx.moveTo(pt[0], pt[1] - cross);
+      ctx.lineTo(pt[0], pt[1] + cross);
+    }
+    ctx.lineWidth = 1.5 * inv;
+    ctx.strokeStyle = isErase ? '#fca5a5' : '#fbbf24';
+    ctx.stroke();
+
+    ctx.restore();
+  },
+};
+
 export const panHandTool: ToolPlugin = {
   id: 'pan-hand',
   name: 'Pan Canvas',

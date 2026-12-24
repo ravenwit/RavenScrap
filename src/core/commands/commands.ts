@@ -1,8 +1,9 @@
-import type {
-  CanvasConfig,
-  FragmentLayer,
-  ImageAssetMeta,
-  ProjectDocument,
+import {
+  cloneColorAdjustments,
+  type CanvasConfig,
+  type FragmentLayer,
+  type ImageAssetMeta,
+  type ProjectDocument,
 } from '@core/document/types';
 import type { DocumentCommand } from './history';
 
@@ -195,8 +196,16 @@ export function createDuplicateLayerCommand(
     appearance: {
       ...orig.appearance,
       shadow: { ...orig.appearance.shadow },
-      color: { ...orig.appearance.color },
+      color: cloneColorAdjustments(orig.appearance.color),
     },
+    layerMask: orig.layerMask ? { ...orig.layerMask } : undefined,
+    adjustmentMasks: orig.adjustmentMasks
+      ? orig.adjustmentMasks.map((am, idx) => ({
+          ...am,
+          id: `${am.id}_dup_${idx}_${Date.now().toString(36)}`,
+          develop: cloneColorAdjustments(am.develop),
+        }))
+      : [],
   };
   const nextLayers = [
     ...doc.layers.slice(0, idx + 1),

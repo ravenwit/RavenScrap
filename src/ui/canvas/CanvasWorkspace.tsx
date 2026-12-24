@@ -2,10 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
   Dices,
+  Eraser,
+  Eye,
   FlipHorizontal2,
   FlipVertical2,
   ImagePlus,
+  Paintbrush,
   Scissors,
+  Sliders,
   Sparkles,
   Trash2,
   X,
@@ -14,6 +18,14 @@ import { toolRegistry } from '@core/registries/registry';
 import { renderViewportFrame } from '@engine/renderer/compositor';
 import { WorkspacePointerController } from '@engine/viewport/pointerController';
 import { useEditorStore } from '@ui/store/useEditorStore';
+
+const QUICK_BRUSH_STYLES = [
+  { id: 'soft-round', label: 'Soft' },
+  { id: 'hard-round', label: 'Hard' },
+  { id: 'chalk', label: 'Chalk' },
+  { id: 'watercolor', label: 'Wash' },
+  { id: 'stipple', label: 'Stipple' },
+] as const;
 
 export const CanvasWorkspace: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -29,6 +41,11 @@ export const CanvasWorkspace: React.FC = () => {
   const doc = useEditorStore((s) => s.document);
   const camera = useEditorStore((s) => s.camera);
   const assets = useEditorStore((s) => s.assets);
+  const masks = useEditorStore((s) => s.masks);
+  const liveBrushSession = useEditorStore((s) => s.liveBrushSession);
+  const brushRenderTick = useEditorStore((s) => s.brushRenderTick);
+  const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
+  const activeMaskTarget = useEditorStore((s) => s.activeMaskTarget);
   const selectedLayerIds = useEditorStore((s) => s.selectedLayerIds);
   const activeToolId = useEditorStore((s) => s.activeToolId);
   const toolParamsById = useEditorStore((s) => s.toolParamsById);
@@ -36,6 +53,8 @@ export const CanvasWorkspace: React.FC = () => {
   const queuedRipStrokes = useEditorStore((s) => s.queuedRipStrokes);
   const dragStart = useEditorStore((s) => s.dragStart);
   const dragCurrent = useEditorStore((s) => s.dragCurrent);
+  const hoverCanvasPt = useEditorStore((s) => s.hoverCanvasPt);
+  const altPressed = useEditorStore((s) => s.altPressed);
   const viewportSize = useEditorStore((s) => s.viewportSize);
 
   const setViewportSize = useEditorStore((s) => s.setViewportSize);
@@ -47,8 +66,11 @@ export const CanvasWorkspace: React.FC = () => {
   const duplicateSelectedLayer = useEditorStore((s) => s.duplicateSelectedLayer);
   const deleteSelectedLayers = useEditorStore((s) => s.deleteSelectedLayers);
   const rerollLayerEdgeSeed = useEditorStore((s) => s.rerollLayerEdgeSeed);
+  const setToolParam = useEditorStore((s) => s.setToolParam);
+  const toggleMaskOverlay = useEditorStore((s) => s.toggleMaskOverlay);
+  const setInspectorTab = useEditorStore((s) => s.setInspectorTab);
+  const setTransientGesture = useEditorStore((s) => s.setTransientGesture);
 
-  // Track container dimensions cleanly via ResizeObserver
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -64,7 +86,6 @@ export const CanvasWorkspace: React.FC = () => {
     return () => ro.disconnect();
   }, [setViewportSize]);
 
-  // Attach native non-passive wheel & Pointer Events + Spacebar temporary pan
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -73,15 +94,22 @@ export const CanvasWorkspace: React.FC = () => {
     const onPointerDown = (e: PointerEvent) => controller.handlePointerDown(e, canvas);
     const onPointerMove = (e: PointerEvent) => controller.handlePointerMove(e, canvas);
     const onPointerUp = (e: PointerEvent) => controller.handlePointerUp(e, canvas);
+    const onPointerLeave = () => controller.handlePointerLeave();
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !(e.target instanceof HTMLInputElement)) {
         controller.setSpacePressed(true);
       }
+      if (e.key === 'Alt') {
+        setTransientGesture({ altPressed: true });
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
         controller.setSpacePressed(false);
+      }
+      if (e.key === 'Alt') {
+        setTransientGesture({ altPressed: false });
       }
     };
 
@@ -90,6 +118,7 @@ export const CanvasWorkspace: React.FC = () => {
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('pointerleave', onPointerLeave);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
@@ -99,12 +128,12 @@ export const CanvasWorkspace: React.FC = () => {
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [controller]);
+  }, [controller, setTransientGesture]);
 
-  // High-DPI synchronized Canvas 2D render pass
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -131,7 +160,11 @@ export const CanvasWorkspace: React.FC = () => {
         document: doc,
         camera,
         assets,
+        masks,
         cache: useEditorStore.getState().fragmentCache,
+        liveBrushSession,
+        showMaskOverlay,
+        activeMaskTarget,
         selectedLayerIds,
         activeToolId,
         toolParams: toolParamsById[activeToolId] ?? {},
@@ -139,6 +172,8 @@ export const CanvasWorkspace: React.FC = () => {
         queuedStrokes: queuedRipStrokes,
         dragStart,
         dragCurrent,
+        hoverCanvasPt,
+        altPressed,
       });
     });
 
@@ -147,6 +182,11 @@ export const CanvasWorkspace: React.FC = () => {
     doc,
     camera,
     assets,
+    masks,
+    liveBrushSession,
+    brushRenderTick,
+    showMaskOverlay,
+    activeMaskTarget,
     selectedLayerIds,
     activeToolId,
     toolParamsById,
@@ -154,12 +194,16 @@ export const CanvasWorkspace: React.FC = () => {
     queuedRipStrokes,
     dragStart,
     dragCurrent,
+    hoverCanvasPt,
+    altPressed,
     viewportSize,
   ]);
 
   const activeTool = toolRegistry.get(activeToolId);
   const ripMode = String((toolParamsById['rip-line'] ?? {}).ripMode ?? 'single');
   const isMultiRipActive = activeToolId === 'rip-line' && ripMode === 'multi';
+  const isBrushActive = activeToolId === 'mask-brush';
+  const brushParams = toolParamsById['mask-brush'] ?? {};
   const primarySelectedId =
     selectedLayerIds.length === 1 ? selectedLayerIds[0] : null;
 
@@ -228,77 +272,134 @@ export const CanvasWorkspace: React.FC = () => {
         </div>
       )}
 
-      {(isMultiRipActive || primarySelectedId) && doc.layers.length > 0 && (
-        <div className="floating-context-bar">
-          {isMultiRipActive && (
-            <>
-              <span style={{ fontSize: 12, color: '#fde68a', padding: '0 4px' }}>
-                {queuedRipStrokes.length === 0
-                  ? 'Sketch multiple tear lines, then tap Rip'
-                  : `${queuedRipStrokes.length} tear line(s) ready`}
-              </span>
-              <button
-                className="btn btn-primary btn-sm"
-                disabled={queuedRipStrokes.length === 0}
-                onClick={executeQueuedMultiRip}
-              >
-                <Scissors size={13} />
-                <span>Rip All ({queuedRipStrokes.length})</span>
-              </button>
-              {queuedRipStrokes.length > 0 && (
+      {(isMultiRipActive || isBrushActive || primarySelectedId) &&
+        doc.layers.length > 0 && (
+          <div className="floating-context-bar">
+            {isMultiRipActive ? (
+              <>
+                <span style={{ fontSize: 12, color: '#fde68a', padding: '0 4px' }}>
+                  {queuedRipStrokes.length === 0
+                    ? 'Sketch multiple tear lines, then tap Rip'
+                    : `${queuedRipStrokes.length} tear line(s) ready`}
+                </span>
                 <button
-                  className="btn btn-sm"
-                  title="Clear queued tear lines"
-                  onClick={clearQueuedMultiRip}
+                  className="btn btn-primary btn-sm"
+                  disabled={queuedRipStrokes.length === 0}
+                  onClick={executeQueuedMultiRip}
                 >
-                  <X size={13} />
+                  <Scissors size={13} />
+                  <span>Rip All ({queuedRipStrokes.length})</span>
                 </button>
-              )}
-            </>
-          )}
+                {queuedRipStrokes.length > 0 && (
+                  <button
+                    className="btn btn-sm"
+                    title="Clear queued tear lines"
+                    onClick={clearQueuedMultiRip}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </>
+            ) : isBrushActive ? (
+              <>
+                <button
+                  className={`btn btn-sm ${
+                    brushParams.brushMode !== 'erase' ? 'btn-primary' : ''
+                  }`}
+                  title="Paint Mask (+)"
+                  onClick={() => setToolParam('mask-brush', 'brushMode', 'paint')}
+                >
+                  <Paintbrush size={13} />
+                  <span>+</span>
+                </button>
+                <button
+                  className={`btn btn-sm ${
+                    brushParams.brushMode === 'erase' ? 'btn-primary' : ''
+                  }`}
+                  title="Erase Mask (-)"
+                  onClick={() => setToolParam('mask-brush', 'brushMode', 'erase')}
+                >
+                  <Eraser size={13} />
+                  <span>-</span>
+                </button>
 
-          {primarySelectedId && !isMultiRipActive && (
-            <>
-              <button
-                className="btn btn-sm"
-                title="Re-roll organic tear pattern seed"
-                onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
-              >
-                <Dices size={14} />
-                <span>Re-roll Edge</span>
-              </button>
-              <button
-                className="btn btn-sm"
-                title="Flip Horizontal"
-                onClick={() => flipSelectedLayers('x')}
-              >
-                <FlipHorizontal2 size={14} />
-              </button>
-              <button
-                className="btn btn-sm"
-                title="Flip Vertical"
-                onClick={() => flipSelectedLayers('y')}
-              >
-                <FlipVertical2 size={14} />
-              </button>
-              <button
-                className="btn btn-sm"
-                title="Duplicate Piece (Cmd/Ctrl+D)"
-                onClick={duplicateSelectedLayer}
-              >
-                <Copy size={14} />
-              </button>
-              <button
-                className="btn btn-sm btn-danger"
-                title="Delete Piece (Backspace)"
-                onClick={deleteSelectedLayers}
-              >
-                <Trash2 size={14} />
-              </button>
-            </>
-          )}
-        </div>
-      )}
+                {QUICK_BRUSH_STYLES.map((st) => (
+                  <button
+                    key={st.id}
+                    className={`mini-chip ${
+                      (brushParams.brushStyle ?? 'soft-round') === st.id
+                        ? 'active'
+                        : ''
+                    }`}
+                    onClick={() => setToolParam('mask-brush', 'brushStyle', st.id)}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+
+                <button
+                  className={`btn btn-sm ${showMaskOverlay ? 'btn-ruby-active' : ''}`}
+                  title="Toggle Ruby Red Mask Overlay (O)"
+                  onClick={toggleMaskOverlay}
+                >
+                  <Eye size={13} />
+                </button>
+
+                {activeMaskTarget.kind === 'adjustment-mask' && (
+                  <button
+                    className="btn btn-sm"
+                    title="Adjust Tone, Curves & Color for this mask"
+                    onClick={() => setInspectorTab('develop')}
+                  >
+                    <Sliders size={13} />
+                    <span>Develop</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              primarySelectedId && (
+                <>
+                  <button
+                    className="btn btn-sm"
+                    title="Re-roll organic tear pattern seed"
+                    onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
+                  >
+                    <Dices size={14} />
+                    <span>Re-roll Edge</span>
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    title="Flip Horizontal"
+                    onClick={() => flipSelectedLayers('x')}
+                  >
+                    <FlipHorizontal2 size={14} />
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    title="Flip Vertical"
+                    onClick={() => flipSelectedLayers('y')}
+                  >
+                    <FlipVertical2 size={14} />
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    title="Duplicate Piece (Cmd/Ctrl+D)"
+                    onClick={duplicateSelectedLayer}
+                  >
+                    <Copy size={14} />
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    title="Delete Piece (Backspace)"
+                    onClick={deleteSelectedLayers}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </>
+              )
+            )}
+          </div>
+        )}
     </main>
   );
 };

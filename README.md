@@ -19,8 +19,16 @@ npm run dev
   - **Freehand Tear Cutout (`L`)** & **Shape Cutout (`S`)**: Punch out closed shapes (keeping the remainder with a true hit-tested hole), trim inside, or extract copies.
   - **Move & Transform (`V`)**: Hit-tests exact irregular polygons (including holes), with drag, corner resize, rotation, and horizontal/vertical flip.
 - **6 Pluggable Craft Edge Styles**: `Torn Paper`, `Burnt / Charred`, `Pinking Shears`, `Postage Stamp`, `Wet-Tear / Bleed`, and `Clean Cut`, each with seeded deterministic contours and a **Re-roll Edge** button.
-- **Photoshop-Style Layering & Paper Depth**: Layer z-reordering, hide/lock, duplicate, 12 blend modes, opacity, elevation drop shadows, surface paper grain, per-piece film presets & color sliders, and 4 procedural artboard surfaces (`Cotton Art Paper`, `Kraft Cardboard`, `Solid Color`, `Transparent Alpha`).
-- **Local-First & Portable**: Automatic IndexedDB saves (with hash-deduplicated photo blobs), portable `.ravenscrap.zip` project archives, and sequential memory-safe 4K `PNG`, `WebP`, and `JPG` exports.
+- **Lightroom-Grade Color & Detail Develop Suite**:
+  - **Tone Curves**: Monotone cubic Hermite point curves (`RGB`, `R`, `G`, `B`) + Parametric region sliders (`Highlights`, `Lights`, `Darks`, `Shadows`) + live histogram backdrop.
+  - **Basic Tone & White Balance**: `Temp`, `Tint`, `Exposure (EV)`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Vibrance`, and `Saturation`.
+  - **8-Band HSL Color Mixer & 3-Way Color Grading**: Interactive swatch HSL mixer (`Red` → `Magenta`) and circular `Shadows`, `Midtones`, `Highlights` colorist wheels with `Blending` and `Balance`.
+  - **Texture, Details, Dehaze & Film Grain**: Multi-scale frequency-separated `Texture`, `Clarity`, `Sharpening`, atmospheric `Dehaze`, and midtone-weighted `Film Grain`.
+- **Photoshop & Lightroom Brush Masking (`B`)**:
+  - **5 Brush Tip Styles**: `Soft Airbrush`, `Hard Round`, `Chalk / Charcoal`, `Watercolor Wash`, and `Stipple / Splatter` (`[` / `]` resize, `Alt` erase, `O` Ruby Red Mask Overlay).
+  - **Dual Masking Workflow**: Non-destructive **Photoshop Layer Blend Mask** (brush away or feather parts of a scrap) + stackable **Local Adjustment Masks** (apply any Develop edit selectively inside brushed masks at 60 fps via A/B GPU pre-buffering).
+- **Photoshop-Style Layering & Paper Depth**: Layer z-reordering, hide/lock, duplicate, 12 blend modes, opacity, elevation drop shadows, surface paper grain, and 4 procedural artboard surfaces (`Cotton Art Paper`, `Kraft Cardboard`, `Solid Color`, `Transparent Alpha`).
+- **Local-First & Portable**: Automatic IndexedDB saves (with hash-deduplicated photo & mask blobs), portable `.ravenscrap.zip` project archives, and sequential memory-safe 4K `PNG`, `WebP`, and `JPG` exports.
 
 ## Modular 4-Layer Architecture
 

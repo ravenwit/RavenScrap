@@ -1,6 +1,12 @@
 import type { FragmentLayer } from '@core/document/types';
 import { getPolygonBounds } from '@core/geometry/polygon';
+import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
 import { edgeStyleRegistry } from '@core/registries/registry';
+import {
+  drawAlignedMaskToContext,
+  sampleAlignedMaskAlpha,
+  type MaskRuntime,
+} from '@engine/storage/maskStorage';
 import { drawPaperFiberOverlay } from '@plugins/backgrounds/backgrounds';
 import { applyColorAdjustmentsToCanvas } from '@plugins/filters/colorFilters';
 
@@ -39,16 +45,66 @@ function pickScaleBucket(desiredScale: number): number {
   return SCALE_BUCKETS[SCALE_BUCKETS.length - 1];
 }
 
+function applyLayerTransparencyMask(
+  canvas: HTMLCanvasElement,
+  layer: FragmentLayer,
+  masks: Map<string, MaskRuntime>,
+  offsetX: number,
+  offsetY: number,
+  scale: number
+): void {
+  const lm = layer.layerMask;
+  if (!lm || !lm.enabled) return;
+  const maskRuntime = masks.get(lm.maskId);
+  if (!maskRuntime) return;
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+
+  // Fast GPU path when feather == 0
+  if (lm.feather < 0.5) {
+    ctx.save();
+    ctx.globalCompositeOperation = lm.inverted ? 'destination-out' : 'destination-in';
+    drawAlignedMaskToContext(ctx, maskRuntime, offsetX, offsetY, scale);
+    ctx.restore();
+    return;
+  }
+
+  // Feathered alpha path
+  const alphaArr = sampleAlignedMaskAlpha({
+    mask: maskRuntime,
+    offsetX,
+    offsetY,
+    scale,
+    targetW: canvas.width,
+    targetH: canvas.height,
+    featherPx: lm.feather,
+  });
+  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = imgData.data;
+  for (let p = 0, i = 3; p < alphaArr.length; p++, i += 4) {
+    if (d[i] === 0) continue;
+    const m = lm.inverted ? 255 - alphaArr[p] : alphaArr[p];
+    d[i] = ((d[i] * m + 127) / 255) | 0;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
 /**
- * Renders a single FragmentLayer into a target HTMLCanvasElement (either newly allocated for LRU preview
- * or a reusable scratch canvas during sequential 4K export).
+ * Renders a single FragmentLayer (including Global Develop, Local Adjustment Masks, Paper Grain,
+ * and Layer Transparency Mask) into a target HTMLCanvasElement.
  */
 export function rasterizeFragmentToCanvas(
   layer: FragmentLayer,
   asset: LoadedAssetRuntime,
+  masks: Map<string, MaskRuntime>,
   desiredScale: number,
   maxBitmapSide: number,
-  reuseCanvas?: HTMLCanvasElement
+  reuseCanvas?: HTMLCanvasElement,
+  options?: {
+    skipLayerMask?: boolean;
+    skipAdjustmentMaskId?: string;
+  }
 ): RenderedFragmentBitmap | null {
   const bounds = getPolygonBounds(layer.mask);
   if (bounds.width <= 0.5 || bounds.height <= 0.5) return null;
@@ -71,7 +127,7 @@ export function rasterizeFragmentToCanvas(
   canvas.width = targetW;
   canvas.height = targetH;
 
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
   ctx.clearRect(0, 0, targetW, targetH);
 
@@ -88,15 +144,52 @@ export function rasterizeFragmentToCanvas(
     params: layer.edgeStyle.params,
   });
 
-  // 2. Apply per-piece color adjustments / filter preset
-  applyColorAdjustmentsToCanvas(canvas, layer.appearance.color);
+  // 2. Apply Global Lightroom-grade Develop settings
+  applyColorAdjustmentsToCanvas(canvas, layer.appearance.color, {
+    pixelScale: scale,
+    seed: layer.edgeStyle.seed,
+  });
 
-  // 3. Apply subtle paper grain overlay clipped strictly to non-transparent pixels of this fragment
+  // 3. Apply stacked Local Adjustment Masks
+  const adjMasks = layer.adjustmentMasks ?? [];
+  for (let idx = 0; idx < adjMasks.length; idx++) {
+    const am = adjMasks[idx];
+    if (!am.enabled || am.opacity <= 0.002) continue;
+    if (options?.skipAdjustmentMaskId === am.id) continue;
+    if (isNeutralDevelopSettings(am.develop)) continue;
+    const mRuntime = masks.get(am.maskId);
+    if (!mRuntime) continue;
+
+    const maskAlpha = sampleAlignedMaskAlpha({
+      mask: mRuntime,
+      offsetX,
+      offsetY,
+      scale,
+      targetW,
+      targetH,
+      featherPx: am.feather,
+    });
+
+    applyColorAdjustmentsToCanvas(canvas, am.develop, {
+      pixelScale: scale,
+      seed: (layer.edgeStyle.seed + (idx + 1) * 997) >>> 0,
+      maskAlpha,
+      maskOpacity: am.opacity,
+      maskInverted: am.inverted,
+    });
+  }
+
+  // 4. Apply subtle paper grain overlay clipped strictly to non-transparent pixels
   if (layer.appearance.paperGrain > 0.01) {
     ctx.save();
     ctx.globalCompositeOperation = 'source-atop';
     drawPaperFiberOverlay(ctx, targetW, targetH, layer.appearance.paperGrain);
     ctx.restore();
+  }
+
+  // 5. Apply non-destructive Photoshop-style Layer Transparency Mask
+  if (!options?.skipLayerMask) {
+    applyLayerTransparencyMask(canvas, layer, masks, offsetX, offsetY, scale);
   }
 
   return {
@@ -109,8 +202,194 @@ export function rasterizeFragmentToCanvas(
 }
 
 /**
- * Bounded LRU cache of per-fragment preview bitmaps (default budget 120 MiB, max preview side 1024px)
- * so tablet browsers (iPad Safari) never hit canvas memory limits even with 50+ fragments.
+ * Pre-buffered A/B GPU compositor for locked 60-120fps live brush painting!
+ * Pre-renders Buffer A (without target mask) and Buffer B (100% adjusted) ONCE at pointerdown,
+ * so every pointermove brush dab composites solely via GPU Canvas 2D drawImage (< 0.5 ms/frame).
+ */
+export class LiveBrushPreviewSession {
+  readonly layerId: string;
+  readonly targetKind: 'layer-mask' | 'adjustment-mask';
+  readonly adjustmentMaskId?: string;
+  readonly maskId: string;
+
+  private baseBitmap: RenderedFragmentBitmap;
+  private fullAdjustedCanvas: HTMLCanvasElement | null = null;
+  private scratchCanvas: HTMLCanvasElement;
+  private outputCanvas: HTMLCanvasElement;
+  private lastCompositedVersion = -1;
+
+  constructor(params: {
+    layer: FragmentLayer;
+    asset: LoadedAssetRuntime;
+    masks: Map<string, MaskRuntime>;
+    targetKind: 'layer-mask' | 'adjustment-mask';
+    adjustmentMaskId?: string;
+    viewportZoom: number;
+    dpr: number;
+  }) {
+    const {
+      layer,
+      asset,
+      masks,
+      targetKind,
+      adjustmentMaskId,
+      viewportZoom,
+      dpr,
+    } = params;
+
+    this.layerId = layer.id;
+    this.targetKind = targetKind;
+    this.adjustmentMaskId = adjustmentMaskId;
+
+    const rawScale =
+      Math.max(layer.transform.scaleX, layer.transform.scaleY) * viewportZoom * dpr;
+    const bucket = Math.min(1.0, pickScaleBucket(rawScale));
+
+    if (targetKind === 'layer-mask') {
+      this.maskId = layer.layerMask?.maskId ?? '';
+      const base = rasterizeFragmentToCanvas(layer, asset, masks, bucket, 896, undefined, {
+        skipLayerMask: true,
+      });
+      if (!base) throw new Error('Failed to initialize live brush base buffer');
+      this.baseBitmap = base;
+    } else {
+      const am = (layer.adjustmentMasks ?? []).find((m) => m.id === adjustmentMaskId);
+      this.maskId = am?.maskId ?? '';
+      const base = rasterizeFragmentToCanvas(layer, asset, masks, bucket, 896, undefined, {
+        skipLayerMask: true,
+        skipAdjustmentMaskId: adjustmentMaskId,
+      });
+      if (!base) throw new Error('Failed to initialize live adjustment brush buffer');
+      this.baseBitmap = base;
+
+      if (am && !isNeutralDevelopSettings(am.develop)) {
+        const adj = document.createElement('canvas');
+        adj.width = base.canvas.width;
+        adj.height = base.canvas.height;
+        const actx = adj.getContext('2d', { willReadFrequently: true });
+        if (actx) {
+          actx.drawImage(base.canvas, 0, 0);
+          applyColorAdjustmentsToCanvas(adj, am.develop, {
+            pixelScale: base.scale,
+            seed: layer.edgeStyle.seed + 777,
+          });
+        }
+        this.fullAdjustedCanvas = adj;
+      }
+    }
+
+    this.scratchCanvas = document.createElement('canvas');
+    this.scratchCanvas.width = this.baseBitmap.canvas.width;
+    this.scratchCanvas.height = this.baseBitmap.canvas.height;
+
+    this.outputCanvas = document.createElement('canvas');
+    this.outputCanvas.width = this.baseBitmap.canvas.width;
+    this.outputCanvas.height = this.baseBitmap.canvas.height;
+  }
+
+  compositeFrame(
+    layer: FragmentLayer,
+    masks: Map<string, MaskRuntime>
+  ): RenderedFragmentBitmap {
+    const maskRuntime = masks.get(this.maskId);
+    const curVer = maskRuntime?.version ?? 0;
+
+    if (curVer !== this.lastCompositedVersion) {
+      this.lastCompositedVersion = curVer;
+      const w = this.outputCanvas.width;
+      const h = this.outputCanvas.height;
+      const outCtx = this.outputCanvas.getContext('2d')!;
+      outCtx.clearRect(0, 0, w, h);
+      outCtx.drawImage(this.baseBitmap.canvas, 0, 0);
+
+      if (this.targetKind === 'layer-mask' && maskRuntime) {
+        const inverted = layer.layerMask?.inverted ?? false;
+        outCtx.save();
+        outCtx.globalCompositeOperation = inverted ? 'destination-out' : 'destination-in';
+        drawAlignedMaskToContext(
+          outCtx,
+          maskRuntime,
+          this.baseBitmap.offsetX,
+          this.baseBitmap.offsetY,
+          this.baseBitmap.scale
+        );
+        outCtx.restore();
+      } else if (
+        this.targetKind === 'adjustment-mask' &&
+        maskRuntime &&
+        this.fullAdjustedCanvas
+      ) {
+        const am = (layer.adjustmentMasks ?? []).find(
+          (m) => m.id === this.adjustmentMaskId
+        );
+        if (am && am.enabled && am.opacity > 0.002) {
+          const sCtx = this.scratchCanvas.getContext('2d')!;
+          sCtx.clearRect(0, 0, w, h);
+          sCtx.drawImage(this.fullAdjustedCanvas, 0, 0);
+          sCtx.save();
+          sCtx.globalCompositeOperation = am.inverted
+            ? 'destination-out'
+            : 'destination-in';
+          drawAlignedMaskToContext(
+            sCtx,
+            maskRuntime,
+            this.baseBitmap.offsetX,
+            this.baseBitmap.offsetY,
+            this.baseBitmap.scale
+          );
+          sCtx.restore();
+
+          outCtx.save();
+          outCtx.globalAlpha = am.opacity;
+          outCtx.drawImage(this.scratchCanvas, 0, 0);
+          outCtx.restore();
+        }
+        // Re-apply Layer Transparency Mask if present
+        if (layer.layerMask?.enabled) {
+          const lmRuntime = masks.get(layer.layerMask.maskId);
+          if (lmRuntime) {
+            outCtx.save();
+            outCtx.globalCompositeOperation = layer.layerMask.inverted
+              ? 'destination-out'
+              : 'destination-in';
+            drawAlignedMaskToContext(
+              outCtx,
+              lmRuntime,
+              this.baseBitmap.offsetX,
+              this.baseBitmap.offsetY,
+              this.baseBitmap.scale
+            );
+            outCtx.restore();
+          }
+        }
+      }
+    }
+
+    return {
+      canvas: this.outputCanvas,
+      offsetX: this.baseBitmap.offsetX,
+      offsetY: this.baseBitmap.offsetY,
+      scale: this.baseBitmap.scale,
+      byteSize: this.baseBitmap.byteSize,
+    };
+  }
+
+  dispose(): void {
+    this.baseBitmap.canvas.width = 0;
+    this.baseBitmap.canvas.height = 0;
+    if (this.fullAdjustedCanvas) {
+      this.fullAdjustedCanvas.width = 0;
+      this.fullAdjustedCanvas.height = 0;
+    }
+    this.scratchCanvas.width = 0;
+    this.scratchCanvas.height = 0;
+    this.outputCanvas.width = 0;
+    this.outputCanvas.height = 0;
+  }
+}
+
+/**
+ * Bounded LRU cache of per-fragment preview bitmaps (default budget 120 MiB, max preview side 1024px).
  */
 export class FragmentBitmapCache {
   private entries = new Map<string, CacheEntry>();
@@ -123,10 +402,29 @@ export class FragmentBitmapCache {
     this.maxPreviewSide = maxPreviewSide;
   }
 
-  private buildSignature(layer: FragmentLayer, bucketScale: number): string {
+  private buildSignature(
+    layer: FragmentLayer,
+    masks: Map<string, MaskRuntime>,
+    bucketScale: number
+  ): string {
     const outerLen = layer.mask.outer.length;
     const p0 = layer.mask.outer[0] ?? [0, 0];
     const pMid = layer.mask.outer[Math.floor(outerLen / 2)] ?? [0, 0];
+
+    const lm = layer.layerMask;
+    const lmSig = lm
+      ? `${lm.maskId}:${lm.enabled}:${lm.inverted}:${lm.feather}:${masks.get(lm.maskId)?.version ?? 0}`
+      : 'nolm';
+
+    const amSig = (layer.adjustmentMasks ?? [])
+      .map(
+        (am) =>
+          `${am.id}:${am.enabled}:${am.inverted}:${am.opacity.toFixed(2)}:${am.feather}:${
+            masks.get(am.maskId)?.version ?? 0
+          }:${JSON.stringify(am.develop)}`
+      )
+      .join(';');
+
     return [
       layer.assetId,
       outerLen,
@@ -140,6 +438,8 @@ export class FragmentBitmapCache {
       JSON.stringify(layer.edgeStyle.params),
       layer.appearance.paperGrain.toFixed(2),
       JSON.stringify(layer.appearance.color),
+      lmSig,
+      amSig,
       bucketScale.toFixed(2),
     ].join('|');
   }
@@ -147,17 +447,17 @@ export class FragmentBitmapCache {
   getOrRender(
     layer: FragmentLayer,
     asset: LoadedAssetRuntime,
+    masks: Map<string, MaskRuntime>,
     viewportZoom: number,
     dpr: number
   ): RenderedFragmentBitmap | null {
     const rawScale =
       Math.max(layer.transform.scaleX, layer.transform.scaleY) * viewportZoom * dpr;
     const bucket = pickScaleBucket(rawScale);
-    const signature = this.buildSignature(layer, bucket);
+    const signature = this.buildSignature(layer, masks, bucket);
 
     const existing = this.entries.get(layer.id);
     if (existing && existing.signature === signature) {
-      // Refresh LRU order
       this.entries.delete(layer.id);
       this.entries.set(layer.id, existing);
       return existing;
@@ -170,6 +470,7 @@ export class FragmentBitmapCache {
     const rendered = rasterizeFragmentToCanvas(
       layer,
       asset,
+      masks,
       bucket,
       this.maxPreviewSide
     );
@@ -194,11 +495,14 @@ export class FragmentBitmapCache {
     return entry;
   }
 
+  getCachedBitmap(layerId: string): RenderedFragmentBitmap | undefined {
+    return this.entries.get(layerId);
+  }
+
   evictKey(layerId: string): void {
     const existing = this.entries.get(layerId);
     if (!existing) return;
     this.totalBytes -= existing.byteSize;
-    // Explicitly release backing store memory in WebKit/Blink
     existing.canvas.width = 0;
     existing.canvas.height = 0;
     this.entries.delete(layerId);
