@@ -8,7 +8,7 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(({ mode }) => {
   const base =
-    mode === 'development' ? '/' : process.env.VITE_BASE_PATH || '/ravenscrap/';
+    mode === 'development' ? '/' : process.env.VITE_BASE_PATH || '/RavenScrap/';
 
   return {
     base,
