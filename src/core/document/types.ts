@@ -187,11 +187,52 @@ export interface LayerAppearance {
   color: ColorAdjustments;
 }
 
+export const TICKS_PER_SECOND = 600; // lcm(12, 24, 25, 30, 50, 60)
+
+export type MediaKind = 'image' | 'video' | 'audio' | 'mask';
+
+export interface MediaAssetMeta {
+  id: string;
+  name: string;
+  kind?: MediaKind; // defaults to 'image' (or 'mask' when isMaskAsset)
+  mimeType: string;
+  width: number;  // 0 for pure audio
+  height: number; // 0 for pure audio
+  /** Content hash for deduplication in IndexedDB and .ravenscrap.zip archives. */
+  hash: string;
+  /** True when this asset blob stores a painted grayscale brush mask PNG rather than a user photo. */
+  isMaskAsset?: boolean;
+  /** Video & audio natural duration in canonical ticks (600 ticks/sec). */
+  durationTicks?: number;
+  /** Source video frame rate (estimated or probed). */
+  fps?: number;
+  /** True when a video container includes an embedded audio stream. */
+  hasAudio?: boolean;
+  /** Audio sample rate (e.g., 48000). */
+  sampleRate?: number;
+  /** Audio channel count (1 or 2). */
+  channels?: number;
+  /** Compact normalized [0..1] peak amplitude array for instant timeline waveform drawing. */
+  waveformPeaks?: number[];
+  /** Stored media byte size for IndexedDB quota telemetry. */
+  byteSize?: number;
+  /** Persistence mode: local IndexedDB blob or external file relink. */
+  storageMode?: 'indexeddb' | 'external-relink';
+}
+
+/** Backward-compatible alias for MediaAssetMeta. */
+export type ImageAssetMeta = MediaAssetMeta;
+
 export interface FragmentLayer {
   id: string;
   name: string;
   assetId: string;
+  /** Visual media backing kind (defaults to 'image'). */
+  mediaKind?: 'image' | 'video';
+  /** Photo Mode visibility. */
   visible: boolean;
+  /** Independent Video Mode visibility (defaults to true). */
+  visibleInVideo?: boolean;
   locked: boolean;
   /** Polygon mask in source-photo pixel coordinates [0..asset.width, 0..asset.height]. */
   mask: PolygonWithHoles;
@@ -204,16 +245,130 @@ export interface FragmentLayer {
   adjustmentMasks?: AdjustmentMaskLayer[];
 }
 
-export interface ImageAssetMeta {
+export type MaskAnimatableChannel =
+  | 'maskX'
+  | 'maskY'
+  | 'maskScaleX'
+  | 'maskScaleY'
+  | 'maskRotation'
+  | 'maskOpacity';
+
+export type VideoAnimatableChannel =
+  | 'x'
+  | 'y'
+  | 'scaleX'
+  | 'scaleY'
+  | 'rotation'
+  | 'anchorX'
+  | 'anchorY'
+  | 'opacity'
+  | 'shadowBlur'
+  | 'shadowLift'
+  | 'exposure'
+  | 'contrast'
+  | 'saturation'
+  | 'temperature'
+  | 'blur'
+  | 'developMix' // 0..1 smooth GPU blend between base image & full Lightroom Develop
+  | MaskAnimatableChannel;
+
+export type AudioAnimatableChannel = 'volume'; // 0..2 linear gain
+
+export type KeyframeEasing = 'linear' | 'hold' | 'cubic-bezier';
+
+export interface Keyframe {
   id: string;
+  /** Integer tick on TICKS_PER_SECOND (600) grid. */
+  tick: number;
+  value: number;
+  easing: KeyframeEasing;
+  /** [x1, y1, x2, y2], with x1 & x2 in [0, 1]; y1/y2 may overshoot for paper-snap bounce. */
+  bezier?: [number, number, number, number];
+}
+
+export interface ClipTransition {
+  kind: 'cross-dissolve' | 'dip-to-black';
+  durationTicks: number;
+}
+
+export interface VideoClip {
+  id: string;
+  trackId: string;
+  /** 1:1 link to FragmentLayer (photo or video craft layer). */
+  layerId: string;
+  /** Sequence start tick (inclusive). */
+  inTick: number;
+  /** Sequence end tick (exclusive). */
+  outTick: number;
+  /** Media trim start in source ticks (0 for static photos). */
+  sourceInTick: number;
+  /** Playback speed: [0.25..4.0] forward or [-4.0..-0.25] reverse. */
+  speed: number;
+  linkedAudioClipId?: string;
+  /** True until moved/keyframed in Video Mode (tracks Photo layout via center-anchored bijection). */
+  syncTransformWithPhoto: boolean;
+  /** Independent Video Mode pose in Video Sequence coordinates. */
+  videoTransform?: Transform2D;
+  keyframes: Partial<Record<VideoAnimatableChannel, Keyframe[]>>;
+  adjustmentMaskKeyframes?: Record<
+    string,
+    Partial<Record<MaskAnimatableChannel, Keyframe[]>>
+  >;
+  /** Optional posterize-time rate (e.g., 6, 8, or 12 fps) for stop-motion paper flutter. */
+  stopMotionFps?: number;
+  transitionIn?: ClipTransition;
+  transitionOut?: ClipTransition;
+}
+
+export interface AudioClip {
+  id: string;
+  trackId: string;
+  assetId: string;
   name: string;
-  mimeType: string;
+  inTick: number;
+  outTick: number;
+  sourceInTick: number;
+  speed: number;
+  linkedVideoClipId?: string;
+  /** Base linear volume gain (0..2). */
+  gain: number;
+  fadeInTicks: number;
+  fadeOutTicks: number;
+  keyframes: Partial<Record<AudioAnimatableChannel, Keyframe[]>>;
+}
+
+export interface TimelineTrack {
+  id: string;
+  kind: 'video' | 'audio';
+  /** V1, V2, ... / A1, A2, ... */
+  name: string;
+  muted: boolean;
+  solo: boolean;
+  locked: boolean;
+  /** Video track visibility. */
+  visible: boolean;
+}
+
+export interface TimelineMarker {
+  id: string;
+  tick: number;
+  label: string;
+  color: string;
+}
+
+export type TimelineFps = 12 | 24 | 25 | 30 | 50 | 60;
+
+export interface TimelineDocument {
+  /** Independent even integer width (e.g., 1920 or 1080). */
   width: number;
+  /** Independent even integer height (e.g., 1080 or 1920). */
   height: number;
-  /** Content hash for deduplication in IndexedDB and .ravenscrap.zip archives. */
-  hash: string;
-  /** True when this asset blob stores a painted grayscale brush mask PNG rather than a user photo. */
-  isMaskAsset?: boolean;
+  fps: TimelineFps;
+  durationTicks: number;
+  tracks: TimelineTrack[];
+  videoClips: VideoClip[];
+  audioClips: AudioClip[];
+  markers: TimelineMarker[];
 }
 
 export interface BackgroundConfig {
@@ -228,14 +383,16 @@ export interface CanvasConfig {
 }
 
 export interface ProjectDocument {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   id: string;
   name: string;
   updatedAt: number;
   canvas: CanvasConfig;
-  assets: Record<string, ImageAssetMeta>;
+  assets: Record<string, MediaAssetMeta>;
   /** Ordered bottom-to-top. */
   layers: FragmentLayer[];
+  /** Present in v2; auto-hydrated on load for v1 projects. */
+  timeline?: TimelineDocument;
 }
 
 export const HSL_BAND_IDS: HslBandId[] = [
@@ -442,9 +599,46 @@ export function createDefaultEdgeStyle(seed?: number): EdgeStyleConfig {
   };
 }
 
+export function createDefaultTimeline(
+  durationSeconds = 10,
+  width = 1920,
+  height = 1080,
+  fps: TimelineFps = 30
+): TimelineDocument {
+  return {
+    width: Math.max(64, Math.min(4096, Math.round(width / 2) * 2)),
+    height: Math.max(64, Math.min(4096, Math.round(height / 2) * 2)),
+    fps,
+    durationTicks: Math.max(TICKS_PER_SECOND, Math.round(durationSeconds * TICKS_PER_SECOND)),
+    tracks: [
+      {
+        id: 'track_v1',
+        kind: 'video',
+        name: 'V1',
+        muted: false,
+        solo: false,
+        locked: false,
+        visible: true,
+      },
+      {
+        id: 'track_a1',
+        kind: 'audio',
+        name: 'A1',
+        muted: false,
+        solo: false,
+        locked: false,
+        visible: true,
+      },
+    ],
+    videoClips: [],
+    audioClips: [],
+    markers: [],
+  };
+}
+
 export function createEmptyDocument(name = 'Untitled RavenScrap'): ProjectDocument {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id: `proj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     name,
     updatedAt: Date.now(),
@@ -461,13 +655,14 @@ export function createEmptyDocument(name = 'Untitled RavenScrap'): ProjectDocume
     },
     assets: {},
     layers: [],
+    timeline: createDefaultTimeline(),
   };
 }
 
 export function createFullPhotoLayer(params: {
   id: string;
   name: string;
-  asset: ImageAssetMeta;
+  asset: MediaAssetMeta;
   canvasWidth: number;
   canvasHeight: number;
   seed?: number;
@@ -486,12 +681,15 @@ export function createFullPhotoLayer(params: {
   const maxTargetH = canvasHeight * 0.65;
   const fitScale = Math.min(1, maxTargetW / Math.max(1, w), maxTargetH / Math.max(1, h));
   const cascade = (offsetIndex % 6) * 28;
+  const mediaKind: 'image' | 'video' = asset.kind === 'video' ? 'video' : 'image';
 
   return {
     id,
     name,
     assetId: asset.id,
+    mediaKind,
     visible: true,
+    visibleInVideo: true,
     locked: false,
     mask: {
       outer: rectRing,

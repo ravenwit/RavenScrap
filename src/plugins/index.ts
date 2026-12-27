@@ -14,6 +14,8 @@ import { wetTearEdgeStyle } from './edge-styles/wetTear';
 import {
   freehandCutTool,
   maskBrushTool,
+  maskGradientTool,
+  maskObjectTool,
   panHandTool,
   ripLineTool,
   selectTransformTool,
@@ -53,6 +55,8 @@ export function registerDefaultPlugins(): void {
   toolRegistry.register(freehandCutTool);
   toolRegistry.register(shapeCutTool);
   toolRegistry.register(maskBrushTool);
+  toolRegistry.register(maskGradientTool);
+  toolRegistry.register(maskObjectTool);
   toolRegistry.register(panHandTool);
 
   // 3. Color Filter Presets

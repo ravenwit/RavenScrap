@@ -5,7 +5,12 @@ import { CanvasWorkspace } from '@ui/canvas/CanvasWorkspace';
 import { InspectorPanel } from '@ui/panels/InspectorPanel';
 import { LayersPanel } from '@ui/panels/LayersPanel';
 import { ExportModal } from '@ui/modals/ExportModal';
-import { useEditorStore } from '@ui/store/useEditorStore';
+import { TimelinePanel } from '@ui/timeline/TimelinePanel';
+import {
+  isCuttingToolId,
+  isMaskingToolId,
+  useEditorStore,
+} from '@ui/store/useEditorStore';
 
 export const EditorShell: React.FC = () => {
   const [isLeftOpen, setIsLeftOpen] = useState(true);
@@ -14,6 +19,7 @@ export const EditorShell: React.FC = () => {
   const resizingRef = useRef(false);
 
   const initWorkspace = useEditorStore((s) => s.initWorkspace);
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
   const toasts = useEditorStore((s) => s.toasts);
 
   useEffect(() => {
@@ -24,7 +30,7 @@ export const EditorShell: React.FC = () => {
     }
   }, [initWorkspace]);
 
-  // Global Studio Keyboard Shortcuts
+  // Global Studio Keyboard Shortcuts (Photo + Video Premiere shortcuts)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -32,7 +38,8 @@ export const EditorShell: React.FC = () => {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
       ) {
         return;
       }
@@ -68,6 +75,67 @@ export const EditorShell: React.FC = () => {
         return;
       }
 
+      // Premiere Video Mode shortcuts
+      if (state.workspaceMode === 'video') {
+        if (isMod && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          state.razorSplitAtPlayhead();
+          return;
+        }
+        if (e.code === 'Space' && !isMod && !e.altKey) {
+          e.preventDefault();
+          state.togglePlay();
+          return;
+        }
+        if (e.key === 'ArrowLeft' && !isMod && !e.altKey) {
+          e.preventDefault();
+          state.stepFrames(e.shiftKey ? -10 : -1);
+          return;
+        }
+        if (e.key === 'ArrowRight' && !isMod && !e.altKey) {
+          e.preventDefault();
+          state.stepFrames(e.shiftKey ? 10 : 1);
+          return;
+        }
+        if (e.key === 'Home') {
+          e.preventDefault();
+          state.setPlayheadTick(0);
+          return;
+        }
+        if (e.key === 'End') {
+          e.preventDefault();
+          state.setPlayheadTick(state.document.timeline?.durationTicks ?? 6000);
+          return;
+        }
+        if ((e.key === 'Backspace' || e.key === 'Delete') && e.shiftKey) {
+          if (state.selectedClipIds.length > 0) {
+            e.preventDefault();
+            state.rippleDeleteSelectedClip();
+          }
+          return;
+        }
+        if (e.key === 'Backspace' || e.key === 'Delete') {
+          if (state.selectedKeyframe) {
+            e.preventDefault();
+            const kf = state.selectedKeyframe;
+            state.editKeyframe({
+              clipKind: kf.clipKind,
+              clipId: kf.clipId,
+              channel: kf.channel,
+              adjustmentMaskId: kf.adjustmentMaskId,
+              action: { type: 'remove', keyframeIdOrTick: kf.keyframeId },
+            });
+            state.setSelectedKeyframe(null);
+            return;
+          }
+          if (state.selectedLayerIds.length === 0 && state.selectedClipIds.length > 0) {
+            e.preventDefault();
+            state.rippleDeleteSelectedClip();
+            return;
+          }
+        }
+      }
+
       if (e.key === 'Backspace' || e.key === 'Delete') {
         if (state.selectedLayerIds.length > 0) {
           e.preventDefault();
@@ -76,7 +144,27 @@ export const EditorShell: React.FC = () => {
         return;
       }
 
+      if (
+        e.key === 'Enter' &&
+        (state.activeGradientSession || state.activeCutoutStampSession)
+      ) {
+        e.preventDefault();
+        if (state.activeGradientSession) state.clearActiveGradientSession();
+        if (state.activeCutoutStampSession) state.clearActiveCutoutStampSession();
+        return;
+      }
+
       if (e.key === 'Escape') {
+        if (state.activeGradientSession) {
+          e.preventDefault();
+          state.clearActiveGradientSession();
+          return;
+        }
+        if (state.activeCutoutStampSession) {
+          e.preventDefault();
+          state.clearActiveCutoutStampSession();
+          return;
+        }
         state.clearQueuedMultiRip();
         state.selectLayers([]);
         return;
@@ -93,7 +181,10 @@ export const EditorShell: React.FC = () => {
           state.adjustBrushSize(1.19);
           return;
         }
-        if (e.key.toLowerCase() === 'x' && state.activeToolId === 'mask-brush') {
+        if (
+          e.key.toLowerCase() === 'x' &&
+          isMaskingToolId(state.activeToolId)
+        ) {
           e.preventDefault();
           state.toggleBrushPaintErase();
           return;
@@ -105,6 +196,28 @@ export const EditorShell: React.FC = () => {
         }
 
         const upper = e.key.toUpperCase();
+
+        // Group shortcuts: C / Shift+C (Cut group) and M / Shift+M (Mask group)
+        if (upper === 'C') {
+          e.preventDefault();
+          if (e.shiftKey || isCuttingToolId(state.activeToolId)) {
+            state.cycleToolInGroup('cut');
+          } else {
+            state.activateToolGroup('cut');
+          }
+          return;
+        }
+
+        if (upper === 'M') {
+          e.preventDefault();
+          if (e.shiftKey || isMaskingToolId(state.activeToolId)) {
+            state.cycleToolInGroup('mask');
+          } else {
+            state.activateToolGroup('mask');
+          }
+          return;
+        }
+
         const matchedTool = toolRegistry
           .list()
           .find((t) => t.shortcut.toUpperCase() === upper);
@@ -154,10 +267,13 @@ export const EditorShell: React.FC = () => {
           </aside>
         )}
 
-        {/* Center Infinite Canvas + Floating Bottom Figma Dock */}
-        <CanvasWorkspace />
+        {/* Center Stage: Canvas / Program Monitor + Resizable Premiere Timeline Dock (Video Mode) */}
+        <div className="studio-center-column">
+          <CanvasWorkspace />
+          {workspaceMode === 'video' && <TimelinePanel />}
+        </div>
 
-        {/* Figma Right Sidebar: Full-Height Resizable Properties & Develop Inspector */}
+        {/* Figma Right Sidebar: Full-Height Resizable Properties, Develop, Masks & Motion Inspector */}
         {isRightOpen && (
           <aside
             className="right-sidebar"

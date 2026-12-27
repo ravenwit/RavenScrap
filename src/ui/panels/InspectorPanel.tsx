@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Clapperboard,
   Dices,
   FlipHorizontal2,
   FlipVertical2,
@@ -20,6 +21,7 @@ import {
   normalizeColorAdjustments,
   type BlendMode,
   type ColorAdjustments,
+  type Transform2D,
 } from '@core/document/types';
 import { computeRgbaHistogram, isNeutralCurves } from '@core/imaging/curves';
 import {
@@ -30,17 +32,29 @@ import {
   backgroundRegistry,
   edgeStyleRegistry,
   filterPresetRegistry,
+  getToolsInGroup,
   toolRegistry,
 } from '@core/registries/registry';
+import {
+  evaluateSingleVideoClipAtTick,
+  isLayerAnimatedInVideo,
+  resolveClipBaseVideoTransform,
+} from '@core/timeline/evaluator';
 import { CurvesEditor } from '@ui/components/CurvesEditor';
 import {
   ColorGradingWidget,
   HslMixerWidget,
 } from '@ui/components/HslGradingPanel';
 import { MaskingPanel } from '@ui/components/MaskingPanel';
+import { MotionInspector } from '@ui/components/MotionInspector';
 import { SchemaParamControls } from '@ui/components/SchemaParamControls';
 import { StudioSlider } from '@ui/components/StudioSlider';
-import { useEditorStore } from '@ui/store/useEditorStore';
+import { TOOL_ICON_MAP } from '@ui/toolbar/ToolRail';
+import {
+  isCuttingToolId,
+  isMaskingToolId,
+  useEditorStore,
+} from '@ui/store/useEditorStore';
 
 const BLEND_MODES: { label: string; value: BlendMode }[] = [
   { label: 'Normal', value: 'source-over' },
@@ -113,6 +127,9 @@ const CollapsibleCard: React.FC<CollapsibleCardProps> = ({
 export const InspectorPanel: React.FC = () => {
   const doc = useEditorStore((s) => s.document);
   const selectedLayerIds = useEditorStore((s) => s.selectedLayerIds);
+  const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  const playheadTick = useEditorStore((s) => s.playheadTick);
   const activeToolId = useEditorStore((s) => s.activeToolId);
   const toolParamsById = useEditorStore((s) => s.toolParamsById);
   const inspectorTab = useEditorStore((s) => s.inspectorTab);
@@ -125,6 +142,9 @@ export const InspectorPanel: React.FC = () => {
   const setActiveTool = useEditorStore((s) => s.setActiveTool);
   const setToolParam = useEditorStore((s) => s.setToolParam);
   const updateLayerTransform = useEditorStore((s) => s.updateLayerTransform);
+  const updateVideoTransformInteractive = useEditorStore(
+    (s) => s.updateVideoTransformInteractive
+  );
   const flipSelectedLayers = useEditorStore((s) => s.flipSelectedLayers);
   const setLayerEdgeStyle = useEditorStore((s) => s.setLayerEdgeStyle);
   const setLayerEdgeParam = useEditorStore((s) => s.setLayerEdgeParam);
@@ -172,6 +192,61 @@ export const InspectorPanel: React.FC = () => {
       ? doc.layers.find((l) => l.id === selectedLayerIds[selectedLayerIds.length - 1])
       : undefined;
 
+  const selectedAudioClip = useMemo(() => {
+    if (selectedLayer || selectedClipIds.length === 0) return undefined;
+    return doc.timeline?.audioClips.find((c) => selectedClipIds.includes(c.id));
+  }, [selectedLayer, selectedClipIds, doc.timeline]);
+
+  const activeTransform: Transform2D | null = useMemo(() => {
+    if (!selectedLayer) return null;
+    if (workspaceMode !== 'video' || !doc.timeline) {
+      return selectedLayer.transform;
+    }
+    const clip =
+      doc.timeline.videoClips.find(
+        (c) =>
+          c.layerId === selectedLayer.id &&
+          selectedClipIds.includes(c.id)
+      ) ??
+      doc.timeline.videoClips.find(
+        (c) =>
+          c.layerId === selectedLayer.id &&
+          playheadTick >= c.inTick &&
+          playheadTick < c.outTick
+      ) ??
+      doc.timeline.videoClips.find((c) => c.layerId === selectedLayer.id);
+    if (!clip) return selectedLayer.transform;
+    const track = doc.timeline.tracks.find((t) => t.id === clip.trackId);
+    if (!track) return resolveClipBaseVideoTransform(doc, clip, selectedLayer);
+    return evaluateSingleVideoClipAtTick(
+      doc,
+      clip,
+      track,
+      selectedLayer,
+      playheadTick
+    ).transform;
+  }, [selectedLayer, workspaceMode, doc, selectedClipIds, playheadTick]);
+
+  const applyMetricTransformUpdate = (
+    updater: (t: Transform2D) => Transform2D,
+    coalesceField: string
+  ) => {
+    if (!selectedLayer) return;
+    if (workspaceMode === 'video') {
+      updateVideoTransformInteractive(
+        selectedLayer.id,
+        updater,
+        `vmetric:${selectedLayer.id}:${coalesceField}`
+      );
+    } else {
+      updateLayerTransform(selectedLayer.id, updater);
+    }
+  };
+
+  const isSelectedAnimated = selectedLayer
+    ? isLayerAnimatedInVideo(doc, selectedLayer.id)
+    : false;
+
   const activeAdjustmentMask =
     selectedLayer && activeMaskTarget.kind === 'adjustment-mask'
       ? (selectedLayer.adjustmentMasks ?? []).find((m) => m.id === activeMaskTarget.id)
@@ -194,13 +269,16 @@ export const InspectorPanel: React.FC = () => {
       }
     }
     const asset = assets.get(selectedLayer.assetId);
-    if (asset && asset.image.naturalWidth > 0) {
+    const sourceEl =
+      asset?.posterCanvas ??
+      (asset && asset.image.naturalWidth > 0 ? asset.image : null);
+    if (asset && sourceEl) {
       const c = document.createElement('canvas');
-      c.width = Math.min(200, asset.width);
-      c.height = Math.min(200, asset.height);
+      c.width = Math.min(200, Math.max(1, asset.width));
+      c.height = Math.min(200, Math.max(1, asset.height));
       const ctx = c.getContext('2d');
       if (ctx) {
-        ctx.drawImage(asset.image, 0, 0, c.width, c.height);
+        ctx.drawImage(sourceEl, 0, 0, c.width, c.height);
         const hist = computeRgbaHistogram(ctx.getImageData(0, 0, c.width, c.height).data);
         c.width = 0;
         c.height = 0;
@@ -301,7 +379,7 @@ export const InspectorPanel: React.FC = () => {
     <div className="figma-inspector-root">
       {/* STICKY HEADER: Selection Info & Mode Switcher (Never scrolls out of view!) */}
       <div className="inspector-sticky-header">
-        {selectedLayer ? (
+        {selectedLayer && activeTransform ? (
           <>
             <div className="inspector-piece-bar">
               <input
@@ -328,31 +406,43 @@ export const InspectorPanel: React.FC = () => {
               </button>
             </div>
 
-            {/* Figma-Style Compact Transform Metrics Grid */}
+            {/* Figma-Style Compact Transform Metrics Grid (Mode-aware: Photo Artboard vs Video Frame) */}
             <div className="figma-metrics-grid">
-              <label className="metric-box" title="X Position">
+              <label
+                className="metric-box"
+                title={workspaceMode === 'video' ? 'Video Frame X' : 'X Position'}
+              >
                 <span className="metric-tag">X</span>
                 <input
                   type="number"
-                  value={Math.round(selectedLayer.transform.x)}
+                  value={Math.round(activeTransform.x)}
                   onChange={(e) =>
-                    updateLayerTransform(selectedLayer.id, (t) => ({
-                      ...t,
-                      x: Number(e.target.value) || 0,
-                    }))
+                    applyMetricTransformUpdate(
+                      (t) => ({
+                        ...t,
+                        x: Number(e.target.value) || 0,
+                      }),
+                      'x'
+                    )
                   }
                 />
               </label>
-              <label className="metric-box" title="Y Position">
+              <label
+                className="metric-box"
+                title={workspaceMode === 'video' ? 'Video Frame Y' : 'Y Position'}
+              >
                 <span className="metric-tag">Y</span>
                 <input
                   type="number"
-                  value={Math.round(selectedLayer.transform.y)}
+                  value={Math.round(activeTransform.y)}
                   onChange={(e) =>
-                    updateLayerTransform(selectedLayer.id, (t) => ({
-                      ...t,
-                      y: Number(e.target.value) || 0,
-                    }))
+                    applyMetricTransformUpdate(
+                      (t) => ({
+                        ...t,
+                        y: Number(e.target.value) || 0,
+                      }),
+                      'y'
+                    )
                   }
                 />
               </label>
@@ -362,14 +452,17 @@ export const InspectorPanel: React.FC = () => {
                   type="number"
                   min={5}
                   max={1000}
-                  value={Math.round(selectedLayer.transform.scaleX * 100)}
+                  value={Math.round(activeTransform.scaleX * 100)}
                   onChange={(e) => {
                     const s = Math.max(0.05, (Number(e.target.value) || 100) / 100);
-                    updateLayerTransform(selectedLayer.id, (t) => ({
-                      ...t,
-                      scaleX: s,
-                      scaleY: s,
-                    }));
+                    applyMetricTransformUpdate(
+                      (t) => ({
+                        ...t,
+                        scaleX: s,
+                        scaleY: s,
+                      }),
+                      'scale'
+                    );
                   }}
                 />
               </label>
@@ -377,26 +470,29 @@ export const InspectorPanel: React.FC = () => {
                 <span className="metric-tag">∠</span>
                 <input
                   type="number"
-                  value={Math.round((selectedLayer.transform.rotation * 180) / Math.PI)}
+                  value={Math.round((activeTransform.rotation * 180) / Math.PI)}
                   onChange={(e) => {
                     const rad = ((Number(e.target.value) || 0) * Math.PI) / 180;
-                    updateLayerTransform(selectedLayer.id, (t) => ({
-                      ...t,
-                      rotation: rad,
-                    }));
+                    applyMetricTransformUpdate(
+                      (t) => ({
+                        ...t,
+                        rotation: rad,
+                      }),
+                      'rotation'
+                    );
                   }}
                 />
               </label>
             </div>
 
-            {/* 3 Segmented Mode Tabs */}
-            <div className="inspector-tabs">
+            {/* 4 Segmented Mode Tabs: Craft | Develop | Masks | Motion */}
+            <div className="inspector-tabs cols-4">
               <button
                 type="button"
                 className={`inspector-tab ${inspectorTab === 'craft' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('craft')}
               >
-                <Scissors size={13} />
+                <Scissors size={12} />
                 <span>Craft</span>
               </button>
               <button
@@ -404,7 +500,7 @@ export const InspectorPanel: React.FC = () => {
                 className={`inspector-tab ${inspectorTab === 'develop' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('develop')}
               >
-                <Sliders size={13} />
+                <Sliders size={12} />
                 <span>Develop</span>
                 {(isToneModified ||
                   isCurvesModified ||
@@ -418,11 +514,24 @@ export const InspectorPanel: React.FC = () => {
                 className={`inspector-tab ${inspectorTab === 'masks' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('masks')}
               >
-                <Layers size={13} />
+                <Layers size={12} />
                 <span>Masks{maskCount > 0 ? ` (${maskCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className={`inspector-tab ${inspectorTab === 'motion' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('motion')}
+              >
+                <Clapperboard size={12} />
+                <span>Motion</span>
+                {isSelectedAnimated && <span className="mod-dot cyan" />}
               </button>
             </div>
           </>
+        ) : selectedAudioClip ? (
+          <div className="sidebar-panel-header" style={{ padding: 0, border: 'none' }}>
+            <span>Audio Track Clip Inspector</span>
+          </div>
         ) : (
           <div className="sidebar-panel-header" style={{ padding: 0, border: 'none' }}>
             <span>Page & Artboard Properties</span>
@@ -433,14 +542,48 @@ export const InspectorPanel: React.FC = () => {
       {/* SCROLLABLE BODY: Pure block scroll container (display: block + overflow-y: auto) */}
       <div className="inspector-scroll-viewport">
         <div className="inspector-block-list">
-          {/* Active Tool Options (when using Rip / Freehand / Shape tools) */}
+          {/* Active Tool Options (highlighted Cut Studio card or Select options) */}
           {activeTool &&
-            activeTool.id !== 'mask-brush' &&
+            !isMaskingToolId(activeTool.id) &&
             activeTool.paramsSchema.length > 0 && (
-              <div className="figma-section">
+              <div
+                className={`figma-section ${
+                  isCuttingToolId(activeTool.id) ? 'tool-section-cut' : ''
+                }`}
+              >
                 <div className="figma-section-title-row">
-                  <span>Tool · {activeTool.name}</span>
+                  <span>
+                    {isCuttingToolId(activeTool.id)
+                      ? `Cut Studio · ${activeTool.name}`
+                      : `Tool · ${activeTool.name}`}
+                  </span>
                 </div>
+
+                {isCuttingToolId(activeTool.id) && (
+                  <div
+                    className="seg-pill-bar cols-3"
+                    style={{ marginBottom: 10 }}
+                  >
+                    {getToolsInGroup('cut').map((sub) => {
+                      const SubIcon = TOOL_ICON_MAP[sub.iconName] ?? Scissors;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          className={`seg-pill ${
+                            sub.id === activeTool.id ? 'active' : ''
+                          }`}
+                          title={`${sub.name} (${sub.shortcut})`}
+                          onClick={() => setActiveTool(sub.id)}
+                        >
+                          <SubIcon size={11} />
+                          <span>{sub.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <SchemaParamControls
                   schema={activeTool.paramsSchema}
                   values={toolParamsById[activeTool.id] ?? {}}
@@ -997,7 +1140,12 @@ export const InspectorPanel: React.FC = () => {
 
               {/* TAB 3: MASKS & BRUSH */}
               {inspectorTab === 'masks' && <MaskingPanel layer={selectedLayer} />}
+
+              {/* TAB 4: MOTION & KEYFRAMES */}
+              {inspectorTab === 'motion' && <MotionInspector />}
             </>
+          ) : selectedAudioClip ? (
+            <MotionInspector />
           ) : (
             /* Canvas Artboard & Background Settings (when no piece is selected) */
             <div className="figma-section">

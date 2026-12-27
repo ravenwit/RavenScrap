@@ -32,16 +32,20 @@ export function createDocumentPatchCommand(params: {
   } = params;
 
   const beforeSnapshot = {
+    schemaVersion: beforeDoc.schemaVersion,
     canvas: beforeDoc.canvas,
     assets: beforeDoc.assets,
     layers: beforeDoc.layers,
+    timeline: beforeDoc.timeline,
     name: beforeDoc.name,
   };
 
   const afterSnapshot = {
+    schemaVersion: afterDoc.schemaVersion,
     canvas: afterDoc.canvas,
     assets: afterDoc.assets,
     layers: afterDoc.layers,
+    timeline: afterDoc.timeline,
     name: afterDoc.name,
   };
 
@@ -57,25 +61,28 @@ export function createDocumentPatchCommand(params: {
     execute(doc: ProjectDocument): ProjectDocument {
       return {
         ...doc,
+        schemaVersion: snapAfter.schemaVersion,
         name: snapAfter.name,
         canvas: snapAfter.canvas,
         assets: snapAfter.assets,
         layers: snapAfter.layers,
+        timeline: snapAfter.timeline,
       };
     },
     undo(doc: ProjectDocument): ProjectDocument {
       return {
         ...doc,
+        schemaVersion: snapBefore.schemaVersion,
         name: snapBefore.name,
         canvas: snapBefore.canvas,
         assets: snapBefore.assets,
         layers: snapBefore.layers,
+        timeline: snapBefore.timeline,
       };
     },
     merge(next: DocumentCommand): DocumentCommand | null {
       // Replay next onto a dummy doc to capture its target snapshot cleanly
       const nextAfter = next.execute({
-        schemaVersion: 1,
         id: beforeDoc.id,
         updatedAt: next.timestamp,
         ...snapAfter,
@@ -83,9 +90,11 @@ export function createDocumentPatchCommand(params: {
       return buildCmd(
         snapBefore,
         {
+          schemaVersion: nextAfter.schemaVersion,
           canvas: nextAfter.canvas,
           assets: nextAfter.assets,
           layers: nextAfter.layers,
+          timeline: nextAfter.timeline,
           name: nextAfter.name,
         },
         next.timestamp

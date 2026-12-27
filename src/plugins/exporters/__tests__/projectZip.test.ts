@@ -54,5 +54,73 @@ describe('Portable .ravenscrap.zip Project Archive Round-Trip', () => {
     expect(restoredBlob).toBeDefined();
     const restoredBytes = new Uint8Array(await restoredBlob!.arrayBuffer());
     expect(Array.from(restoredBytes)).toEqual(Array.from(fakePngBytes));
+    expect(restored.document.schemaVersion).toBe(2);
+    expect(restored.document.timeline?.videoClips.length).toBe(1);
+    expect(restored.missingAssetIds).toEqual([]);
+  });
+
+  it('supports Lightweight Relink mode omitting heavy video/audio blobs while keeping photos & timeline intact', async () => {
+    const doc = createEmptyDocument('Video Reel');
+    const photoMeta: ImageAssetMeta = {
+      id: 'asset_photo',
+      name: 'Cover',
+      kind: 'image',
+      mimeType: 'image/png',
+      width: 400,
+      height: 300,
+      hash: 'photo_hash_1',
+    };
+    const videoMeta: ImageAssetMeta = {
+      id: 'asset_vid',
+      name: 'Clip',
+      kind: 'video',
+      mimeType: 'video/mp4',
+      width: 1920,
+      height: 1080,
+      hash: 'video_hash_1',
+      durationTicks: 3000,
+    };
+    doc.assets[photoMeta.id] = photoMeta;
+    doc.assets[videoMeta.id] = videoMeta;
+    doc.layers.push(
+      createFullPhotoLayer({
+        id: 'l_photo',
+        name: 'Cover',
+        asset: photoMeta,
+        canvasWidth: 1920,
+        canvasHeight: 1440,
+      }),
+      createFullPhotoLayer({
+        id: 'l_vid',
+        name: 'Clip',
+        asset: videoMeta,
+        canvasWidth: 1920,
+        canvasHeight: 1440,
+      })
+    );
+
+    const blobs = new Map<string, Blob>([
+      ['asset_photo', new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' })],
+      ['asset_vid', new Blob([new Uint8Array(2048).fill(7)], { type: 'video/mp4' })],
+    ]);
+
+    const fullZip = await createProjectZipArchive(doc, async (id) => blobs.get(id), {
+      bundleMode: 'full',
+    });
+    const fullRestored = await parseProjectZipArchive(await fullZip.arrayBuffer());
+    expect(fullRestored.bundleMode).toBe('full');
+    expect(fullRestored.missingAssetIds).toEqual([]);
+    expect(fullRestored.assetBlobs.get('asset_vid')?.size).toBe(2048);
+
+    const lightZip = await createProjectZipArchive(doc, async (id) => blobs.get(id), {
+      bundleMode: 'lightweight-relink',
+    });
+    expect(lightZip.size).toBeLessThan(fullZip.size);
+    const lightRestored = await parseProjectZipArchive(await lightZip.arrayBuffer());
+    expect(lightRestored.bundleMode).toBe('lightweight-relink');
+    expect(lightRestored.missingAssetIds).toEqual(['asset_vid']);
+    expect(lightRestored.document.assets['asset_vid'].storageMode).toBe('external-relink');
+    expect(lightRestored.assetBlobs.has('asset_photo')).toBe(true);
+    expect(lightRestored.assetBlobs.has('asset_vid')).toBe(false);
   });
 });
