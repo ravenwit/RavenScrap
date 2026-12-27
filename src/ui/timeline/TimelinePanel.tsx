@@ -1,0 +1,301 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Lock,
+  Trash2,
+  Unlock,
+  Upload,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { useEditorStore } from '@ui/store/useEditorStore';
+import {
+  RULER_HEIGHT,
+  TimelineCanvas,
+  buildTimelineRowLayout,
+} from './TimelineCanvas';
+import { TransportBar } from './TransportBar';
+
+const SUPPORTED_MEDIA_EXT_RE =
+  /\.(png|jpe?g|webp|gif|avif|mp4|m4v|mov|webm|mp3|m4a|wav|ogg|aac|flac)$/i;
+
+export function isSupportedTimelineDropFile(file: File): boolean {
+  return (
+    file.type.startsWith('image/') ||
+    file.type.startsWith('video/') ||
+    file.type.startsWith('audio/') ||
+    SUPPORTED_MEDIA_EXT_RE.test(file.name)
+  );
+}
+
+function hasFileTransfer(e: React.DragEvent<HTMLElement>): boolean {
+  return Array.from(e.dataTransfer.types ?? []).includes('Files');
+}
+
+export const TimelinePanel: React.FC = () => {
+  const [heightPx, setHeightPx] = useState(258);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const resizingRef = useRef(false);
+  const dragDepthRef = useRef(0);
+
+  const layers = useEditorStore((s) => s.document.layers);
+  const tl = useEditorStore((s) => s.document.timeline);
+  const expandedTrackIds = useEditorStore((s) => s.expandedTrackIds);
+  const toggleTrackExpanded = useEditorStore((s) => s.toggleTrackExpanded);
+  const updateTimelineTrack = useEditorStore((s) => s.updateTimelineTrack);
+  const removeTimelineTrack = useEditorStore((s) => s.removeTimelineTrack);
+  const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+
+  const layout = useMemo(
+    () =>
+      tl
+        ? buildTimelineRowLayout(tl, expandedTrackIds, layers)
+        : { rows: [], totalHeight: 160 },
+    [tl, expandedTrackIds, layers]
+  );
+
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    resizingRef.current = true;
+    const startY = e.clientY;
+    const startH = heightPx;
+    const onMove = (ev: PointerEvent) => {
+      if (!resizingRef.current) return;
+      const dy = startY - ev.clientY;
+      setHeightPx(Math.min(480, Math.max(168, startH + dy)));
+    };
+    const onUp = () => {
+      resizingRef.current = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      useEditorStore.getState().fitCanvasToViewport();
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+    const files = Array.from(e.dataTransfer.files).filter(isSupportedTimelineDropFile);
+    if (files.length > 0) {
+      void importMediaFiles(files);
+    }
+  };
+
+  if (!tl) return null;
+
+  const videoTrackCount = tl.tracks.filter((t) => t.kind === 'video').length;
+  const audioTrackCount = tl.tracks.filter((t) => t.kind === 'audio').length;
+
+  return (
+    <section
+      className={`timeline-dock${isDragOver ? ' timeline-dock--dragover' : ''}`}
+      style={{ height: `${heightPx}px` }}
+      aria-label="Premiere Multi-Track Timeline"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <div
+        className="timeline-resize-handle"
+        title="Drag to resize Timeline Dock"
+        onPointerDown={startResize}
+      />
+
+      <TransportBar />
+
+      <div className="timeline-body">
+        {/* Left: Track Headers synchronized pixel-for-pixel with TimelineCanvas */}
+        <div className="timeline-headers-col">
+          <div
+            className="timeline-headers-ruler-spacer"
+            style={{ height: RULER_HEIGHT }}
+          >
+            <span>Tracks</span>
+          </div>
+          <div className="timeline-headers-scroll-clip">
+            <div
+              className="timeline-headers-inner"
+              style={{ transform: `translateY(${-scrollTop}px)` }}
+            >
+              {layout.rows.map((row, idx) => {
+                if (row.kind === 'divider') {
+                  return (
+                    <div
+                      key={`div_${idx}`}
+                      className="timeline-header-divider"
+                      style={{ height: row.height }}
+                    />
+                  );
+                }
+
+                if (row.kind === 'kf-lane') {
+                  return (
+                    <div
+                      key={`kf_${row.clipId}_${row.adjustmentMaskId ?? 'base'}_${row.channel}`}
+                      className="timeline-kf-header-row"
+                      style={{ height: row.height }}
+                      title={row.label}
+                    >
+                      <span
+                        className={`kf-lane-dot${row.adjustmentMaskId ? ' adj-mask' : ''}`}
+                      />
+                      <span className="kf-lane-label">{row.label}</span>
+                    </div>
+                  );
+                }
+
+                const tr = row.track;
+                const isExpanded = expandedTrackIds.includes(tr.id);
+                const canDelete =
+                  tr.kind === 'video' ? videoTrackCount > 1 : audioTrackCount > 1;
+                const hasKeyframesOnTrack =
+                  tr.kind === 'video'
+                    ? tl.videoClips.some(
+                        (c) =>
+                          c.trackId === tr.id &&
+                          (Object.values(c.keyframes).some((k) => k && k.length > 0) ||
+                            (c.adjustmentMaskKeyframes
+                              ? Object.values(c.adjustmentMaskKeyframes).some((m) =>
+                                  Object.values(m).some((k) => k && k.length > 0)
+                                )
+                              : false))
+                      )
+                    : tl.audioClips.some(
+                        (a) =>
+                          a.trackId === tr.id && (a.keyframes.volume?.length ?? 0) > 0
+                      );
+
+                return (
+                  <div
+                    key={tr.id}
+                    className={`timeline-track-header ${tr.kind}`}
+                    style={{ height: row.height }}
+                  >
+                    <button
+                      type="button"
+                      className="track-twirl-btn"
+                      title={
+                        hasKeyframesOnTrack
+                          ? 'Expand / Collapse Keyframe Lanes'
+                          : 'No keyframes on track yet'
+                      }
+                      style={{ opacity: hasKeyframesOnTrack ? 1 : 0.35 }}
+                      onClick={() => toggleTrackExpanded(tr.id)}
+                    >
+                      {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    </button>
+
+                    <span className={`track-badge ${tr.kind}`}>{tr.name}</span>
+
+                    <div className="track-controls">
+                      {tr.kind === 'video' ? (
+                        <button
+                          type="button"
+                          className={`track-ctrl-btn ${!tr.visible ? 'off' : ''}`}
+                          title={tr.visible ? 'Hide Track' : 'Show Track'}
+                          onClick={() =>
+                            updateTimelineTrack(tr.id, { visible: !tr.visible })
+                          }
+                        >
+                          {tr.visible ? <Eye size={11} /> : <EyeOff size={11} />}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`track-ctrl-btn ${tr.muted ? 'muted' : ''}`}
+                          title={tr.muted ? 'Unmute Track' : 'Mute Track'}
+                          onClick={() =>
+                            updateTimelineTrack(tr.id, { muted: !tr.muted })
+                          }
+                        >
+                          {tr.muted ? <VolumeX size={11} /> : <Volume2 size={11} />}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className={`track-ctrl-btn ${tr.solo ? 'solo' : ''}`}
+                        title="Solo Track"
+                        onClick={() => updateTimelineTrack(tr.id, { solo: !tr.solo })}
+                      >
+                        S
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`track-ctrl-btn ${tr.locked ? 'locked' : ''}`}
+                        title={tr.locked ? 'Unlock Track' : 'Lock Track'}
+                        onClick={() =>
+                          updateTimelineTrack(tr.id, { locked: !tr.locked })
+                        }
+                      >
+                        {tr.locked ? <Lock size={10} /> : <Unlock size={10} />}
+                      </button>
+
+                      {canDelete && (
+                        <button
+                          type="button"
+                          className="track-ctrl-btn"
+                          title={`Delete Track ${tr.name}`}
+                          onClick={() => removeTimelineTrack(tr.id)}
+                        >
+                          <Trash2 size={10} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: High-DPI Multi-Track Canvas */}
+        <TimelineCanvas
+          scrollTop={scrollTop}
+          onScrollTopChange={setScrollTop}
+        />
+      </div>
+
+      {isDragOver && (
+        <div className="timeline-drop-overlay" aria-hidden="true">
+          <div className="timeline-drop-pill">
+            <Upload size={14} />
+            <span>Drop images, video, or audio clips onto the timeline</span>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+};

@@ -1,15 +1,19 @@
 import React, { useRef } from 'react';
 import {
+  Clapperboard,
   Download,
   Feather,
   FileArchive,
   FilePlus2,
   FolderOpen,
+  HardDrive,
+  Image,
   ImagePlus,
   Maximize2,
   PanelLeft,
   PanelRight,
   Redo2,
+  Trash2,
   Undo2,
   ZoomIn,
   ZoomOut,
@@ -24,13 +28,19 @@ interface TopBarProps {
   onToggleRight: () => void;
 }
 
+function formatBytesCompact(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(0.1, bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 export const TopBar: React.FC<TopBarProps> = ({
   isLeftOpen,
   isRightOpen,
   onToggleLeft,
   onToggleRight,
 }) => {
-  const photoInputRef = useRef<HTMLInputElement>(null);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
 
   const doc = useEditorStore((s) => s.document);
@@ -38,20 +48,26 @@ export const TopBar: React.FC<TopBarProps> = ({
   const camera = useEditorStore((s) => s.camera);
   const autoSaveStatus = useEditorStore((s) => s.autoSaveStatus);
   const assets = useEditorStore((s) => s.assets);
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  const storageQuota = useEditorStore((s) => s.storageQuota);
 
+  const setWorkspaceMode = useEditorStore((s) => s.setWorkspaceMode);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
   const setCamera = useEditorStore((s) => s.setCamera);
   const fitCanvasToViewport = useEditorStore((s) => s.fitCanvasToViewport);
-  const importPhotoFiles = useEditorStore((s) => s.importPhotoFiles);
+  const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
   const importProjectArchive = useEditorStore((s) => s.importProjectArchive);
+  const cleanUnusedStorageMedia = useEditorStore((s) => s.cleanUnusedStorageMedia);
   const newProject = useEditorStore((s) => s.newProject);
   const setExportModalOpen = useEditorStore((s) => s.setExportModalOpen);
   const pushToast = useEditorStore((s) => s.pushToast);
 
   const handleSaveProjectZip = async () => {
     try {
-      const zipBlob = await createProjectZipArchive(doc, async (id) => assets.get(id)?.blob);
+      const zipBlob = await createProjectZipArchive(doc, async (id) => assets.get(id)?.blob, {
+        bundleMode: 'full',
+      });
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       const slug = (doc.name || 'ravenscrap').toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -116,17 +132,44 @@ export const TopBar: React.FC<TopBarProps> = ({
         </span>
       </div>
 
-      {/* Center: Undo/Redo + Zoom Bar */}
+      {/* Center: [ Photo Studio | Video Motion ] Switcher + Media Import + Undo/Redo + Zoom */}
       <div className="topbar-group">
+        <div
+          className="workspace-mode-switcher"
+          role="tablist"
+          aria-label="Studio Workspace Mode"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === 'photo'}
+            className={`workspace-mode-tab ${workspaceMode === 'photo' ? 'active' : ''}`}
+            onClick={() => setWorkspaceMode('photo')}
+          >
+            <Image size={13} />
+            <span>Photo Studio</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === 'video'}
+            className={`workspace-mode-tab video ${workspaceMode === 'video' ? 'active' : ''}`}
+            onClick={() => setWorkspaceMode('video')}
+          >
+            <Clapperboard size={13} />
+            <span>Video Motion</span>
+          </button>
+        </div>
+
         <input
-          ref={photoInputRef}
+          ref={mediaInputRef}
           type="file"
-          accept="image/*"
+          accept={workspaceMode === 'video' ? 'image/*,video/*,audio/*' : 'image/*,video/*'}
           multiple
           hidden
           onChange={(e) => {
             const list = e.target.files ? Array.from(e.target.files) : [];
-            if (list.length > 0) importPhotoFiles(list);
+            if (list.length > 0) void importMediaFiles(list);
             e.target.value = '';
           }}
         />
@@ -137,7 +180,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           hidden
           onChange={(e) => {
             const f = e.target.files?.[0];
-            if (f) importProjectArchive(f);
+            if (f) void importProjectArchive(f);
             e.target.value = '';
           }}
         />
@@ -145,11 +188,15 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           className="btn"
-          title="Import one or more photos"
-          onClick={() => photoInputRef.current?.click()}
+          title={
+            workspaceMode === 'video'
+              ? 'Import Photos, Video Clips, or Audio Tracks'
+              : 'Import Photos or Video Clips'
+          }
+          onClick={() => mediaInputRef.current?.click()}
         >
           <ImagePlus size={14} />
-          <span>Add Photos</span>
+          <span>{workspaceMode === 'video' ? 'Add Media' : 'Add Photos'}</span>
         </button>
 
         <div className="topbar-pill-cluster">
@@ -209,8 +256,26 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </div>
 
-      {/* Right: Project File Actions + Export + Right Inspector Toggle */}
+      {/* Right: Storage Quota + Project Actions + Export + Right Inspector Toggle */}
       <div className="topbar-group">
+        {storageQuota && storageQuota.storedAssetBytes > 0 && (
+          <div
+            className="storage-quota-pill hide-tablet"
+            title={`Local IndexedDB Media Cache: ${formatBytesCompact(storageQuota.storedAssetBytes)} across ${storageQuota.storedAssetCount} asset(s)`}
+          >
+            <HardDrive size={11} />
+            <span>{formatBytesCompact(storageQuota.storedAssetBytes)}</span>
+            <button
+              type="button"
+              className="quota-clean-btn"
+              title="Clean Unused Media from Local Browser Storage"
+              onClick={() => void cleanUnusedStorageMedia()}
+            >
+              <Trash2 size={11} />
+            </button>
+          </div>
+        )}
+
         <button
           type="button"
           className="btn btn-icon hide-tablet"
@@ -251,11 +316,15 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           className="btn btn-primary"
-          title="Export Finished Artwork up to 4K"
+          title={
+            workspaceMode === 'video'
+              ? 'Export Deterministic MP4 / WebM Video'
+              : 'Export Finished Artwork up to 4K'
+          }
           onClick={() => setExportModalOpen(true)}
         >
           <Download size={14} />
-          <span>Export</span>
+          <span>{workspaceMode === 'video' ? 'Export Video' : 'Export'}</span>
         </button>
 
         <button

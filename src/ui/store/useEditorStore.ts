@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  TICKS_PER_SECOND,
   createDefaultAppearance,
   createDefaultColorAdjustments,
   createDefaultEdgeStyle,
@@ -7,15 +8,29 @@ import {
   createFullPhotoLayer,
   normalizeColorAdjustments,
   type AdjustmentMaskLayer,
+  type AudioClip,
   type BlendMode,
+  type ClipTransition,
   type ColorAdjustments,
   type FragmentLayer,
   type ImageAssetMeta,
+  type KeyframeEasing,
+  type MaskAnimatableChannel,
+  type MediaAssetMeta,
   type Point2D,
   type ProjectDocument,
   type ShadowConfig,
+  type TimelineFps,
+  type TimelineTrack,
   type Transform2D,
+  type VideoAnimatableChannel,
+  type VideoClip,
 } from '@core/document/types';
+import {
+  createDefaultTimelineDocument,
+  hydrateProjectDocument,
+  syncTimelineWithLayers,
+} from '@core/document/migrations';
 import {
   applyCommandWithHistory,
   createHistoryState,
@@ -34,34 +49,106 @@ import {
   createUpdateLayerCommand,
 } from '@core/commands/commands';
 import {
+  createAddMarkerCommand,
+  createAddTrackCommand,
+  createApplyMotionPresetCommand,
+  createEditKeyframeCommand,
+  createMoveClipCommand,
+  createPushClipToPhotoCommand,
+  createRazorSplitCommand,
+  createRemoveMarkerCommand,
+  createRemoveTrackCommand,
+  createRippleDeleteClipCommand,
+  createSetAdjustmentMaskChannelCommand,
+  createSetAudioVolumeKeyframeCommand,
+  createSetVideoChannelValueCommand,
+  createSetVideoClipTransitionCommand,
+  createSlipClipCommand,
+  createSyncClipFromPhotoCommand,
+  createToggleAdjustmentMaskStopwatchCommand,
+  createToggleChannelStopwatchCommand,
+  createTrimClipCommand,
+  createUnlinkClipCommand,
+  createUpdateAudioClipCommand,
+  createUpdateSequenceSettingsCommand,
+  createUpdateTrackCommand,
+  createUpdateVideoClipCommand,
+} from '@core/commands/timelineCommands';
+import {
   performClosedLoopCutout,
   performRipSplit,
   type CutoutMode,
 } from '@core/geometry/cutAndRip';
+import { canvasToSource, sourceToCanvas } from '@core/geometry/polygon';
 import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
 import {
   backgroundRegistry,
   edgeStyleRegistry,
   getDefaultParams,
+  getToolsInGroup,
   toolRegistry,
+  type ToolGroupId,
+  type WandLiveFeedbackOverlay,
 } from '@core/registries/registry';
+import {
+  evaluateVideoFrameAtTick,
+  resolveClipBaseVideoTransform,
+  videoTransformToPhotoTransform,
+} from '@core/timeline/evaluator';
+import { upsertKeyframe, type CubicBezierTuple } from '@core/timeline/keyframes';
+import type { CollageMotionPresetId } from '@core/timeline/motionPresets';
+import { snapTickToFrame, ticksPerFrame } from '@core/timeline/timebase';
+import { reconcileClipsAfterLayerSplit } from '@core/timeline/trackOps';
+import {
+  hitTestGradientGizmo,
+  renderGradientOnMask,
+  type GradientGizmoHandle,
+  type MaskGradientBlendMode,
+  type MaskGradientConfig,
+  type MaskGradientKind,
+} from '@engine/mask/maskGradientEngine';
+import {
+  MagicWandFloodSession,
+  computeCanvasAlignedStampTransform,
+  computeFittedStampTransform,
+  computeInitialStampTransform,
+  prepareLayerSilhouetteBuffer,
+  projectPreparedSilhouetteToMask,
+  stampCanvasPolygonOnMask,
+  type MaskBooleanMode,
+  type PreparedSilhouetteBuffer,
+} from '@engine/mask/maskShapeEngine';
+import {
+  LiveAudioScheduler,
+  prepareImportedAudio,
+} from '@engine/media/audioEngine';
+import {
+  VideoMediaPool,
+  prepareImportedVideo,
+} from '@engine/media/videoDecoderRuntime';
 import {
   FragmentBitmapCache,
   LiveBrushPreviewSession,
+  VideoEdgeStyleCache,
   type LoadedAssetRuntime,
 } from '@engine/renderer/fragmentCache';
 import {
   hitTestLayers,
+  hitTestVideoClips,
   renderFullResolutionExport,
   type ViewportCamera,
 } from '@engine/renderer/compositor';
 import {
+  cleanUnusedMedia,
   computeBlobHash,
+  getStorageQuotaEstimate,
   hydrateRuntimeAssetFromBlob,
   loadLastActiveProjectFromDb,
   persistAssetBlob,
   prepareImportedPhoto,
+  registerRelinkedBlob,
   saveActiveProjectToDb,
+  type StorageQuotaInfo,
 } from '@engine/storage/indexedDbStore';
 import {
   cloneMaskCanvas,
@@ -85,7 +172,93 @@ export type ActiveMaskTarget =
   | { kind: 'layer-mask' }
   | { kind: 'adjustment-mask'; id: string };
 
-export type InspectorTabId = 'craft' | 'develop' | 'masks';
+export type WorkspaceMode = 'photo' | 'video';
+
+export type InspectorTabId = 'craft' | 'develop' | 'masks' | 'motion';
+
+export interface SelectedKeyframeRef {
+  clipKind: 'video' | 'audio';
+  clipId: string;
+  channel: VideoAnimatableChannel | 'volume';
+  keyframeId: string;
+  adjustmentMaskId?: string;
+}
+
+export interface ActiveGradientSession {
+  sessionId: string;
+  layerId: string;
+  maskId: string;
+  /** Mask canvas state BEFORE this gradient session started, enabling lossless live adjustments. */
+  baseBeforeCanvas: HTMLCanvasElement;
+  startCanvas: Point2D;
+  endCanvas: Point2D;
+  config: MaskGradientConfig;
+  activeHandle: GradientGizmoHandle | null;
+}
+
+export interface ActiveCutoutStampSession {
+  sessionId: string;
+  targetLayerId: string;
+  sourceLayerId: string;
+  maskId: string;
+  baseBeforeCanvas: HTMLCanvasElement;
+  preparedBuffer: PreparedSilhouetteBuffer;
+  stampTransform: Transform2D;
+  mode: MaskBooleanMode;
+  includeCraftEdge: boolean;
+  offsetCanvasPx: number;
+  featherCanvasPx: number;
+}
+
+export function isCuttingToolId(toolId: string): boolean {
+  return (
+    toolId === 'rip-line' ||
+    toolId === 'freehand-cut' ||
+    toolId === 'shape-cut'
+  );
+}
+
+export function isMaskingToolId(toolId: string): boolean {
+  return (
+    toolId === 'mask-brush' ||
+    toolId === 'mask-gradient' ||
+    toolId === 'mask-object'
+  );
+}
+
+const DEFAULT_GROUP_TOOL_IDS: Record<ToolGroupId, string[]> = {
+  cut: ['rip-line', 'freehand-cut', 'shape-cut'],
+  mask: ['mask-brush', 'mask-gradient', 'mask-object'],
+};
+
+function resolveGroupForToolId(toolId: string): ToolGroupId | undefined {
+  const plugin = toolRegistry.get(toolId);
+  if (plugin?.group) return plugin.group;
+  if (isCuttingToolId(toolId)) return 'cut';
+  if (isMaskingToolId(toolId)) return 'mask';
+  return undefined;
+}
+
+function resolveOrderedGroupToolIds(group: ToolGroupId): string[] {
+  const registered = getToolsInGroup(group);
+  if (registered.length > 0) {
+    return registered.map((t) => t.id);
+  }
+  return DEFAULT_GROUP_TOOL_IDS[group];
+}
+
+function buildGradientConfigFromToolParams(
+  params: Record<string, unknown>
+): MaskGradientConfig {
+  return {
+    kind: String(params.gradientKind ?? 'linear') as MaskGradientKind,
+    mode: String(params.gradientMode ?? 'add') as MaskGradientBlendMode,
+    midpoint: Math.min(0.92, Math.max(0.08, Number(params.midpoint ?? 50) / 100)),
+    smoothness: Math.min(1, Math.max(0, Number(params.smoothness ?? 100) / 100)),
+    opacity: Math.min(1, Math.max(0.05, Number(params.opacity ?? 100) / 100)),
+    reversed: Boolean(params.reversed ?? false),
+  };
+}
 
 export interface EditorStoreState {
   document: ProjectDocument;
@@ -96,13 +269,19 @@ export interface EditorStoreState {
 
   selectedLayerIds: string[];
   activeToolId: string;
+  lastToolByGroup: Record<ToolGroupId, string>;
   toolParamsById: Record<string, Record<string, unknown>>;
   inspectorTab: InspectorTabId;
 
-  // Masking & Brush workflow state
+  // Masking, Brush, Live Gradient & Object Selection workflow state
   activeMaskTarget: ActiveMaskTarget;
+  /** Default mask kind created when stamping cutouts/wands while activeMaskTarget === 'global'. */
+  preferredNewMaskKind: 'layer-mask' | 'adjustment-mask';
   showMaskOverlay: boolean;
   liveBrushSession: LiveBrushPreviewSession | null;
+  activeGradientSession: ActiveGradientSession | null;
+  activeCutoutStampSession: ActiveCutoutStampSession | null;
+  wandFeedback: WandLiveFeedbackOverlay | null;
   brushRenderTick: number;
 
   camera: ViewportCamera;
@@ -132,6 +311,8 @@ export interface EditorStoreState {
 
   setInspectorTab: (tab: InspectorTabId) => void;
   setActiveTool: (toolId: string) => void;
+  activateToolGroup: (group: ToolGroupId) => void;
+  cycleToolInGroup: (group: ToolGroupId) => void;
   setToolParam: (toolId: string, key: string, value: unknown) => void;
   adjustBrushSize: (deltaFactor: number) => void;
   toggleBrushPaintErase: () => void;
@@ -187,8 +368,9 @@ export interface EditorStoreState {
     coalesceKey?: string
   ) => void;
 
-  // Masking & Brush operations
+  // Masking, Brush, Gradient & Object Shape operations
   setActiveMaskTarget: (target: ActiveMaskTarget) => void;
+  setPreferredNewMaskKind: (kind: 'layer-mask' | 'adjustment-mask') => void;
   setShowMaskOverlay: (show: boolean) => void;
   toggleMaskOverlay: () => void;
   ensureLayerTransparencyMask: (layerId: string) => MaskRuntime | null;
@@ -208,7 +390,10 @@ export interface EditorStoreState {
   ) => void;
   fillOrClearMask: (maskId: string, fillWhite: boolean) => void;
 
-  beginBrushSession: (layerId: string) => {
+  beginBrushSession: (
+    layerId: string,
+    preferKindWhenGlobal?: 'layer-mask' | 'adjustment-mask'
+  ) => {
     layer: FragmentLayer;
     mask: MaskRuntime;
     beforeCanvas: HTMLCanvasElement;
@@ -218,6 +403,99 @@ export interface EditorStoreState {
     mask: MaskRuntime,
     beforeCanvas: HTMLCanvasElement
   ) => Promise<void>;
+
+  // Live Photoshop-style Mask Gradient operations
+  clearActiveGradientSession: () => void;
+  beginOrResumeGradientSession: (
+    layerId: string,
+    canvasPt: Point2D,
+    hitRadiusCanvas: number
+  ) => {
+    layer: FragmentLayer;
+    mask: MaskRuntime;
+    handle: GradientGizmoHandle | 'new';
+    stepBeforeCanvas: HTMLCanvasElement;
+    stepBeforeSession: ActiveGradientSession | null;
+    initialStartCanvas: Point2D;
+    initialEndCanvas: Point2D;
+  } | null;
+  updateLiveGradientDrag: (params: {
+    startCanvas: Point2D;
+    endCanvas: Point2D;
+    midpoint?: number;
+    activeHandle: GradientGizmoHandle | null;
+  }) => void;
+  commitGradientDrag: (
+    stepBeforeCanvas: HTMLCanvasElement,
+    stepBeforeSession: ActiveGradientSession | null
+  ) => Promise<void>;
+
+  // Object Wand, Shape Stamp & Interactive Cutout Silhouette Projection
+  beginMagicWandSession: (
+    layerId: string,
+    seedCanvasPt: Point2D,
+    altKey: boolean
+  ) => {
+    layer: FragmentLayer;
+    mask: MaskRuntime;
+    beforeCanvas: HTMLCanvasElement;
+    wandSession: MagicWandFloodSession;
+    mode: MaskBooleanMode;
+    initialTolerance: number;
+    featherMaskPx: number;
+  } | null;
+  updateMagicWandDrag: (params: {
+    mask: MaskRuntime;
+    beforeCanvas: HTMLCanvasElement;
+    wandSession: MagicWandFloodSession;
+    seedCanvas: Point2D;
+    currentCanvas: Point2D;
+    tolerance: number;
+    mode: MaskBooleanMode;
+    featherMaskPx: number;
+  }) => void;
+  commitMagicWandSession: (
+    mask: MaskRuntime,
+    beforeCanvas: HTMLCanvasElement,
+    wandSession: MagicWandFloodSession,
+    finalTolerance: number
+  ) => Promise<void>;
+  applyCanvasPolygonToMask: (
+    canvasLoop: Point2D[],
+    altKey?: boolean
+  ) => void;
+  applyLayerSilhouetteToMask: (params: {
+    targetLayerId: string;
+    sourceLayerId: string;
+    mode: MaskBooleanMode;
+    includeCraftEdge?: boolean;
+    offsetCanvasPx?: number;
+    featherCanvasPx?: number;
+  }) => void;
+  clearActiveCutoutStampSession: () => void;
+  beginCutoutStampTransformDrag: () => {
+    mask: MaskRuntime;
+    stepBeforeCanvas: HTMLCanvasElement;
+    stepBeforeSession: ActiveCutoutStampSession;
+    initialStampTransform: Transform2D;
+  } | null;
+  updateCutoutStampTransformLive: (
+    updater: (prev: Transform2D) => Transform2D
+  ) => void;
+  commitCutoutStampTransformDrag: (
+    stepBeforeCanvas: HTMLCanvasElement,
+    stepBeforeSession: ActiveCutoutStampSession
+  ) => Promise<void>;
+  updateActiveCutoutStampOptions: (
+    patch: Partial<{
+      mode: MaskBooleanMode;
+      includeCraftEdge: boolean;
+      offsetCanvasPx: number;
+      featherCanvasPx: number;
+      placementPreset: 'fit' | 'canvas';
+    }>,
+    coalesceKey?: string
+  ) => void;
 
   toggleLayerVisibility: (layerId: string) => void;
   toggleLayerLock: (layerId: string) => void;
@@ -254,9 +532,171 @@ export interface EditorStoreState {
     maxDimension: number,
     allowTransparency: boolean
   ) => Promise<HTMLCanvasElement>;
+
+  // === Video Motion Studio State ===
+  workspaceMode: WorkspaceMode;
+  playheadTick: number;
+  isPlaying: boolean;
+  isLooping: boolean;
+  snapEnabled: boolean;
+  timelineZoomPxPerSec: number;
+  timelineScrollSec: number;
+  selectedClipIds: string[];
+  selectedKeyframe: SelectedKeyframeRef | null;
+  expandedTrackIds: string[];
+  storageQuota: StorageQuotaInfo | null;
+  missingMediaAssetIds: string[];
+  videoRenderTick: number;
+  videoPool: VideoMediaPool;
+  videoEdgeCache: VideoEdgeStyleCache;
+  audioScheduler: LiveAudioScheduler;
+
+  // === Video Motion Studio Actions ===
+  setWorkspaceMode: (mode: WorkspaceMode) => void;
+  setPlayheadTick: (tick: number, snapToFrames?: boolean) => void;
+  stepFrames: (deltaFrames: number) => void;
+  play: () => void;
+  pause: () => void;
+  togglePlay: () => void;
+  toggleLoop: () => void;
+  toggleSnap: () => void;
+  setTimelineZoom: (pxPerSec: number) => void;
+  setTimelineScroll: (sec: number) => void;
+  selectClips: (clipIds: string[]) => void;
+  setSelectedKeyframe: (ref: SelectedKeyframeRef | null) => void;
+  toggleTrackExpanded: (trackId: string) => void;
+
+  importMediaFiles: (files: File[] | Blob[], names?: string[]) => Promise<void>;
+  relinkMediaFiles: (files: File[]) => Promise<void>;
+  refreshStorageQuota: () => Promise<void>;
+  cleanUnusedStorageMedia: () => Promise<void>;
+
+  updateSequenceSettings: (
+    patch: Partial<{ width: number; height: number; fps: TimelineFps; durationTicks: number }>,
+    coalesceKey?: string
+  ) => void;
+  addTimelineTrack: (kind: 'video' | 'audio') => void;
+  removeTimelineTrack: (trackId: string) => void;
+  updateTimelineTrack: (
+    trackId: string,
+    patch: Partial<Pick<TimelineTrack, 'name' | 'muted' | 'solo' | 'locked' | 'visible'>>
+  ) => void;
+
+  moveTimelineClip: (
+    clipKind: 'video' | 'audio',
+    clipId: string,
+    newInTick: number,
+    newTrackId?: string,
+    coalesceKey?: string
+  ) => void;
+  trimTimelineClip: (
+    clipKind: 'video' | 'audio',
+    clipId: string,
+    edge: 'in' | 'out',
+    targetTick: number,
+    coalesceKey?: string
+  ) => void;
+  slipTimelineClip: (
+    clipKind: 'video' | 'audio',
+    clipId: string,
+    deltaSourceTicks: number,
+    coalesceKey?: string
+  ) => void;
+  razorSplitAtPlayhead: () => void;
+  rippleDeleteSelectedClip: () => void;
+  unlinkSelectedClip: () => void;
+
+  updateVideoClip: (
+    clipId: string,
+    updater: (clip: VideoClip) => VideoClip,
+    label?: string,
+    coalesceKey?: string
+  ) => void;
+  updateAudioClip: (
+    clipId: string,
+    updater: (clip: AudioClip) => AudioClip,
+    label?: string,
+    coalesceKey?: string
+  ) => void;
+  setVideoClipTransition: (
+    clipId: string,
+    edge: 'in' | 'out',
+    transition: ClipTransition | undefined
+  ) => void;
+
+  setVideoChannelValue: (params: {
+    clipId: string;
+    channel: VideoAnimatableChannel;
+    tick?: number;
+    value: number;
+    forceKeyframe?: boolean;
+    easing?: KeyframeEasing;
+    bezier?: CubicBezierTuple;
+    coalesceKey?: string;
+  }) => void;
+  toggleChannelStopwatch: (
+    clipId: string,
+    channel: VideoAnimatableChannel,
+    tick?: number
+  ) => void;
+  editKeyframe: (params: {
+    clipKind: 'video' | 'audio';
+    clipId: string;
+    channel: VideoAnimatableChannel | 'volume';
+    adjustmentMaskId?: string;
+    action:
+      | { type: 'remove'; keyframeIdOrTick: string | number }
+      | { type: 'move'; keyframeId: string; nextTick: number; nextValue?: number }
+      | { type: 'easing'; keyframeId: string; easing: KeyframeEasing; bezier?: CubicBezierTuple };
+    coalesceKey?: string;
+  }) => void;
+  setAdjustmentMaskChannelValue: (params: {
+    clipId: string;
+    adjustmentMaskId: string;
+    channel: MaskAnimatableChannel;
+    tick?: number;
+    value: number;
+    easing?: KeyframeEasing;
+    bezier?: CubicBezierTuple;
+    coalesceKey?: string;
+  }) => void;
+  toggleAdjustmentMaskStopwatch: (
+    clipId: string,
+    adjustmentMaskId: string,
+    channel: MaskAnimatableChannel,
+    tick?: number
+  ) => void;
+  setAudioVolumeKeyframe: (
+    clipId: string,
+    tick: number,
+    value: number,
+    coalesceKey?: string
+  ) => void;
+  updateVideoTransformInteractive: (
+    layerId: string,
+    updater: (t: Transform2D) => Transform2D,
+    coalesceKey?: string
+  ) => void;
+
+  syncClipFromPhoto: (clipId: string) => void;
+  pushClipToPhoto: (clipId: string) => void;
+  applyMotionPreset: (clipId: string, presetId: CollageMotionPresetId) => void;
+  addMarkerAtPlayhead: (label?: string, color?: string) => void;
+  removeTimelineMarker: (markerId: string) => void;
 }
 
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const maskPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let playbackRafId: number | null = null;
+let playbackOriginMs = 0;
+let playbackOriginTick = 0;
+
+function stopPlaybackRaf(): void {
+  if (playbackRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+    cancelAnimationFrame(playbackRafId);
+  }
+  playbackRafId = null;
+}
 
 function scheduleAutoSave(
   getDoc: () => ProjectDocument,
@@ -285,20 +725,7 @@ function buildInitialToolParams(): Record<string, Record<string, unknown>> {
 }
 
 function normalizeRestoredDocument(doc: ProjectDocument): ProjectDocument {
-  return {
-    ...doc,
-    layers: doc.layers.map((l) => ({
-      ...l,
-      appearance: {
-        ...l.appearance,
-        color: normalizeColorAdjustments(l.appearance?.color),
-      },
-      adjustmentMasks: (l.adjustmentMasks ?? []).map((am) => ({
-        ...am,
-        develop: normalizeColorAdjustments(am.develop),
-      })),
-    })),
-  };
+  return hydrateProjectDocument(doc);
 }
 
 async function hydrateMasksFromLoadedAssets(
@@ -383,6 +810,21 @@ async function persistMaskRuntimeAsAsset(
   } catch {
     // Non-fatal in low-quota environments
   }
+}
+
+function schedulePersistMaskRuntimeAsAsset(
+  mask: MaskRuntime,
+  getState: () => EditorStoreState,
+  setState: (partial: Partial<EditorStoreState> | ((s: EditorStoreState) => Partial<EditorStoreState>)) => void,
+  delayMs = 260
+): void {
+  const prevTimer = maskPersistTimers.get(mask.id);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    maskPersistTimers.delete(mask.id);
+    void persistMaskRuntimeAsAsset(mask, getState, setState);
+  }, delayMs);
+  maskPersistTimers.set(mask.id, timer);
 }
 
 async function createSamplePhotoBlob(
@@ -504,12 +946,20 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   selectedLayerIds: [],
   activeToolId: 'select-transform',
+  lastToolByGroup: {
+    cut: 'rip-line',
+    mask: 'mask-brush',
+  },
   toolParamsById: {},
   inspectorTab: 'craft',
 
   activeMaskTarget: { kind: 'global' },
+  preferredNewMaskKind: 'layer-mask',
   showMaskOverlay: false,
   liveBrushSession: null,
+  activeGradientSession: null,
+  activeCutoutStampSession: null,
+  wandFeedback: null,
   brushRenderTick: 0,
 
   camera: { panX: 80, panY: 60, zoom: 0.48 },
@@ -527,8 +977,29 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   autoSaveStatus: 'saved',
   toasts: [],
 
+  // Video Motion Studio state
+  workspaceMode: 'photo',
+  playheadTick: 0,
+  isPlaying: false,
+  isLooping: true,
+  snapEnabled: true,
+  timelineZoomPxPerSec: 96,
+  timelineScrollSec: 0,
+  selectedClipIds: [],
+  selectedKeyframe: null,
+  expandedTrackIds: [],
+  storageQuota: null,
+  missingMediaAssetIds: [],
+  videoRenderTick: 0,
+  videoPool: new VideoMediaPool(12),
+  videoEdgeCache: new VideoEdgeStyleCache(),
+  audioScheduler: new LiveAudioScheduler(),
+
   async initWorkspace() {
     set({ toolParamsById: buildInitialToolParams() });
+    get().videoPool.setFrameReadyCallback(() => {
+      set((s) => ({ videoRenderTick: s.videoRenderTick + 1 }));
+    });
     try {
       const restored = await loadLastActiveProjectFromDb();
       if (restored && restored.document) {
@@ -538,6 +1009,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           document: normDoc,
           assets: restored.runtimes,
           masks: maskMap,
+          missingMediaAssetIds: restored.missingAssetIds ?? [],
           selectedLayerIds:
             normDoc.layers.length > 0
               ? [normDoc.layers[normDoc.layers.length - 1].id]
@@ -551,6 +1023,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     } catch {
       // Fresh session fallback
     }
+    void get().refreshStorageQuota();
   },
 
   pushToast(message, tone = 'info') {
@@ -580,21 +1053,26 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   fitCanvasToViewport(viewportW, viewportH) {
-    const { document: doc, viewportSize } = get();
+    const { document: doc, viewportSize, workspaceMode } = get();
     const vw = viewportW ?? viewportSize.width;
     const vh = viewportH ?? viewportSize.height;
     if (vw <= 10 || vh <= 10) return;
 
-    const pad = 72;
+    const frameW =
+      workspaceMode === 'video' && doc.timeline ? doc.timeline.width : doc.canvas.width;
+    const frameH =
+      workspaceMode === 'video' && doc.timeline ? doc.timeline.height : doc.canvas.height;
+
+    const pad = workspaceMode === 'video' ? 56 : 72;
     const zoom = Math.min(
       1.5,
       Math.max(
-        0.1,
-        Math.min((vw - pad * 2) / doc.canvas.width, (vh - pad * 2) / doc.canvas.height)
+        0.08,
+        Math.min((vw - pad * 2) / Math.max(1, frameW), (vh - pad * 2) / Math.max(1, frameH))
       )
     );
-    const panX = (vw - doc.canvas.width * zoom) * 0.5;
-    const panY = (vh - doc.canvas.height * zoom) * 0.5;
+    const panX = (vw - frameW * zoom) * 0.5;
+    const panY = (vh - frameH * zoom) * 0.5;
     set({ camera: { panX, panY, zoom } });
   },
 
@@ -605,14 +1083,23 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   setActiveTool(toolId) {
     const toolMap = get().toolParamsById;
     const tool = toolRegistry.get(toolId);
+    const group = resolveGroupForToolId(toolId);
     const updatedMap =
       tool && !toolMap[toolId]
         ? { ...toolMap, [toolId]: getDefaultParams(tool.paramsSchema) }
         : toolMap;
     set((s) => ({
       activeToolId: toolId,
+      lastToolByGroup: group
+        ? { ...s.lastToolByGroup, [group]: toolId }
+        : s.lastToolByGroup,
       toolParamsById: updatedMap,
-      inspectorTab: toolId === 'mask-brush' ? 'masks' : s.inspectorTab,
+      inspectorTab: isMaskingToolId(toolId) ? 'masks' : s.inspectorTab,
+      activeGradientSession:
+        toolId === 'mask-gradient' ? s.activeGradientSession : null,
+      activeCutoutStampSession:
+        toolId === 'mask-object' ? s.activeCutoutStampSession : null,
+      wandFeedback: null,
       activeStroke: [],
       queuedRipStrokes: [],
       dragStart: null,
@@ -620,19 +1107,174 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }));
   },
 
+  activateToolGroup(group) {
+    const orderedIds = resolveOrderedGroupToolIds(group);
+    const remembered = get().lastToolByGroup[group];
+    const targetId = orderedIds.includes(remembered)
+      ? remembered
+      : orderedIds[0];
+    if (targetId) {
+      get().setActiveTool(targetId);
+    }
+  },
+
+  cycleToolInGroup(group) {
+    const orderedIds = resolveOrderedGroupToolIds(group);
+    if (orderedIds.length === 0) return;
+    const { activeToolId, lastToolByGroup } = get();
+    const currentIdx = orderedIds.indexOf(activeToolId);
+    const rememberedIdx = orderedIds.indexOf(lastToolByGroup[group]);
+    const baseIdx =
+      currentIdx >= 0 ? currentIdx : rememberedIdx >= 0 ? rememberedIdx : 0;
+    const nextId = orderedIds[(baseIdx + 1) % orderedIds.length];
+    get().setActiveTool(nextId);
+  },
+
   setToolParam(toolId, key, value) {
+    const nextToolParams = {
+      ...(get().toolParamsById[toolId] ?? {}),
+      [key]: value,
+    };
     set((s) => ({
       toolParamsById: {
         ...s.toolParamsById,
-        [toolId]: {
-          ...(s.toolParamsById[toolId] ?? {}),
-          [key]: value,
-        },
+        [toolId]: nextToolParams,
       },
+      activeCutoutStampSession:
+        toolId === 'mask-object' && key === 'objectMethod' && value !== 'cutout'
+          ? null
+          : s.activeCutoutStampSession,
     }));
+
+    if (
+      toolId === 'mask-object' &&
+      key === 'booleanMode' &&
+      get().activeCutoutStampSession
+    ) {
+      get().updateActiveCutoutStampOptions(
+        { mode: String(value) as MaskBooleanMode },
+        `stamp-mode:${get().activeCutoutStampSession!.sessionId}`
+      );
+      return;
+    }
+
+    // Live Photoshop-style Gradient re-evaluation when tweaking style/mode/midpoint/reverse
+    const gradSession = get().activeGradientSession;
+    if (toolId === 'mask-gradient' && gradSession) {
+      const layer = get().document.layers.find((l) => l.id === gradSession.layerId);
+      const mask = get().masks.get(gradSession.maskId);
+      if (layer && mask) {
+        const beforeSnap = cloneMaskCanvas(mask.canvas);
+        const beforeSession: ActiveGradientSession = { ...gradSession };
+        const nextConfig = buildGradientConfigFromToolParams(nextToolParams);
+        const updatedSession: ActiveGradientSession = {
+          ...gradSession,
+          config: nextConfig,
+        };
+
+        renderGradientOnMask({
+          mask,
+          baseBeforeCanvas: gradSession.baseBeforeCanvas,
+          layerTransform: layer.transform,
+          startCanvas: gradSession.startCanvas,
+          endCanvas: gradSession.endCanvas,
+          config: nextConfig,
+        });
+        mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+        const afterSnap = cloneMaskCanvas(mask.canvas);
+
+        const restoreMaskAndSession = (
+          snap: HTMLCanvasElement,
+          sess: ActiveGradientSession | null
+        ) => {
+          const ctx = mask.canvas.getContext('2d');
+          if (ctx) {
+            ctx.clearRect(0, 0, mask.width, mask.height);
+            ctx.drawImage(snap, 0, 0);
+            mask.version++;
+            mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+          }
+          set({
+            activeGradientSession:
+              get().activeToolId === 'mask-gradient' ? sess : null,
+          });
+          schedulePersistMaskRuntimeAsAsset(mask, get, set);
+        };
+
+        const buildParamCmd = (
+          snapB: HTMLCanvasElement,
+          sessB: ActiveGradientSession | null,
+          snapA: HTMLCanvasElement,
+          sessA: ActiveGradientSession | null,
+          ts: number,
+          skipFirstExec: boolean
+        ): DocumentCommand => {
+          let isFirst = skipFirstExec;
+          return {
+            id: `gradp_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            label: 'Adjust Mask Gradient',
+            coalesceKey: `grad-param:${gradSession.sessionId}:${key}`,
+            timestamp: ts,
+            execute(doc) {
+              if (isFirst) {
+                isFirst = false;
+              } else {
+                restoreMaskAndSession(snapA, sessA);
+              }
+              return { ...doc, updatedAt: Date.now() };
+            },
+            undo(doc) {
+              restoreMaskAndSession(snapB, sessB);
+              return { ...doc, updatedAt: Date.now() };
+            },
+            merge() {
+              // Capture latest mask canvas & session on merge
+              const latestSnap = cloneMaskCanvas(mask.canvas);
+              const latestSess = get().activeGradientSession
+                ? { ...get().activeGradientSession! }
+                : sessA;
+              return buildParamCmd(
+                snapB,
+                sessB,
+                latestSnap,
+                latestSess,
+                Date.now(),
+                false
+              );
+            },
+          };
+        };
+
+        set({ activeGradientSession: updatedSession });
+        const cmd = buildParamCmd(
+          beforeSnap,
+          beforeSession,
+          afterSnap,
+          updatedSession,
+          Date.now(),
+          true
+        );
+        const res = applyCommandWithHistory(get().document, get().history, cmd);
+        set((s) => ({
+          document: res.doc,
+          history: res.history,
+          brushRenderTick: s.brushRenderTick + 1,
+        }));
+        schedulePersistMaskRuntimeAsAsset(mask, get, set);
+      }
+    }
   },
 
   adjustBrushSize(deltaFactor) {
+    const activeId = get().activeToolId;
+    if (activeId === 'mask-object') {
+      const params = get().toolParamsById['mask-object'] ?? {};
+      const curTol = Number(params.tolerance ?? 24);
+      const step = deltaFactor > 1 ? 4 : -4;
+      const nextTol = Math.min(100, Math.max(2, Math.round(curTol + step)));
+      get().setToolParam('mask-object', 'tolerance', nextTol);
+      return;
+    }
     const params = get().toolParamsById['mask-brush'] ?? {};
     const cur = Number(params.size ?? 72);
     const next = Math.min(400, Math.max(6, Math.round(cur * deltaFactor)));
@@ -640,6 +1282,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   toggleBrushPaintErase() {
+    const activeId = get().activeToolId;
+    if (activeId === 'mask-gradient') {
+      const params = get().toolParamsById['mask-gradient'] ?? {};
+      get().setToolParam('mask-gradient', 'reversed', !Boolean(params.reversed));
+      return;
+    }
+    if (activeId === 'mask-object') {
+      const params = get().toolParamsById['mask-object'] ?? {};
+      const cur = String(params.booleanMode ?? 'add');
+      get().setToolParam(
+        'mask-object',
+        'booleanMode',
+        cur === 'subtract' ? 'add' : 'subtract'
+      );
+      return;
+    }
     const params = get().toolParamsById['mask-brush'] ?? {};
     const cur = String(params.brushMode ?? 'paint');
     get().setToolParam('mask-brush', 'brushMode', cur === 'paint' ? 'erase' : 'paint');
@@ -648,23 +1306,41 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   selectLayers(ids) {
     const prevPrimary = get().selectedLayerIds[get().selectedLayerIds.length - 1];
     const nextPrimary = ids[ids.length - 1];
+    const tl = get().document.timeline;
+    const idSet = new Set(ids);
+    const matchingClipIds = tl
+      ? tl.videoClips.filter((c) => idSet.has(c.layerId)).map((c) => c.id)
+      : [];
     set((s) => ({
       selectedLayerIds: ids,
+      selectedClipIds: matchingClipIds.length > 0 ? matchingClipIds : ids.length === 0 ? [] : s.selectedClipIds,
       activeMaskTarget:
         prevPrimary === nextPrimary ? s.activeMaskTarget : { kind: 'global' },
+      activeGradientSession:
+        prevPrimary === nextPrimary ? s.activeGradientSession : null,
+      activeCutoutStampSession:
+        prevPrimary === nextPrimary ? s.activeCutoutStampSession : null,
+      wandFeedback: null,
     }));
   },
 
   dispatchCommand(cmd) {
-    const { document: doc, history, fragmentCache } = get();
+    const { document: doc, history, fragmentCache, videoEdgeCache } = get();
     const result = applyCommandWithHistory(doc, history, cmd);
     const activeIds = new Set(result.doc.layers.map((l) => l.id));
     fragmentCache.pruneRemovedLayers(activeIds);
+    videoEdgeCache.pruneRemovedLayers(activeIds);
+
+    const validClipIds = new Set<string>([
+      ...(result.doc.timeline?.videoClips.map((c) => c.id) ?? []),
+      ...(result.doc.timeline?.audioClips.map((a) => a.id) ?? []),
+    ]);
 
     set((s) => ({
       document: result.doc,
       history: result.history,
       selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
+      selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
     }));
 
     scheduleAutoSave(
@@ -675,16 +1351,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   undo() {
-    const { document: doc, history, fragmentCache } = get();
+    const { document: doc, history, fragmentCache, videoEdgeCache } = get();
     const res = undoCommand(doc, history);
     if (!res.undone) return;
     const activeIds = new Set(res.doc.layers.map((l) => l.id));
     fragmentCache.pruneRemovedLayers(activeIds);
+    videoEdgeCache.pruneRemovedLayers(activeIds);
+    const validClipIds = new Set<string>([
+      ...(res.doc.timeline?.videoClips.map((c) => c.id) ?? []),
+      ...(res.doc.timeline?.audioClips.map((a) => a.id) ?? []),
+    ]);
     set((s) => ({
       document: res.doc,
       history: res.history,
       brushRenderTick: s.brushRenderTick + 1,
       selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
+      selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
     }));
     scheduleAutoSave(
       () => get().document,
@@ -694,9 +1376,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   redo() {
-    const { document: doc, history } = get();
+    const { document: doc, history, fragmentCache, videoEdgeCache } = get();
     const res = redoCommand(doc, history);
     if (!res.redone) return;
+    const activeIds = new Set(res.doc.layers.map((l) => l.id));
+    fragmentCache.pruneRemovedLayers(activeIds);
+    videoEdgeCache.pruneRemovedLayers(activeIds);
     set((s) => ({
       document: res.doc,
       history: res.history,
@@ -757,11 +1442,29 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       }
 
       set({ assets: nextAssetsMap });
-      const cmd = createAddPhotosCommand(get().document, newMetas, newLayers);
-      get().dispatchCommand(cmd);
+      const beforeDoc = get().document;
+      const rawAfter = createAddPhotosCommand(beforeDoc, newMetas, newLayers).execute(beforeDoc);
+      const syncedAfter = syncTimelineWithLayers(rawAfter);
+      get().dispatchCommand(
+        createDocumentPatchCommand({
+          label:
+            newLayers.length === 1
+              ? `Add Photo "${newLayers[0].name}"`
+              : `Add ${newLayers.length} Photos`,
+          beforeDoc,
+          afterDoc: syncedAfter,
+        })
+      );
+
+      const lastLayerId = newLayers.length > 0 ? newLayers[newLayers.length - 1].id : null;
+      const matchingClip = lastLayerId
+        ? get().document.timeline?.videoClips.find((c) => c.layerId === lastLayerId)
+        : undefined;
       set({
-        selectedLayerIds: newLayers.length > 0 ? [newLayers[newLayers.length - 1].id] : [],
+        selectedLayerIds: lastLayerId ? [lastLayerId] : [],
+        selectedClipIds: matchingClip ? [matchingClip.id] : [],
         activeMaskTarget: { kind: 'global' },
+        activeCutoutStampSession: null,
       });
 
       if (downscaledCount > 0) {
@@ -777,6 +1480,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           'success'
         );
       }
+      void get().refreshStorageQuota();
     } catch (err) {
       get().pushToast(
         err instanceof Error ? err.message : 'Could not decode one or more image files',
@@ -805,7 +1509,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   newProject(name = 'Untitled RavenScrap', width = 1920, height = 1440) {
+    get().pause();
     get().fragmentCache.clear();
+    get().videoEdgeCache.clear();
+    get().videoPool.dispose();
     const fresh = createEmptyDocument(name);
     fresh.canvas.width = width;
     fresh.canvas.height = height;
@@ -814,7 +1521,14 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       history: createHistoryState(60),
       masks: new Map(),
       selectedLayerIds: [],
+      selectedClipIds: [],
+      selectedKeyframe: null,
+      playheadTick: 0,
+      missingMediaAssetIds: [],
       activeMaskTarget: { kind: 'global' },
+      activeGradientSession: null,
+      activeCutoutStampSession: null,
+      wandFeedback: null,
       activeStroke: [],
       queuedRipStrokes: [],
     });
@@ -827,9 +1541,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   async importProjectArchive(file) {
+    get().pause();
     set({ isBusy: true });
     try {
-      const { document: rawDoc, assetBlobs } = await parseProjectZipArchive(file);
+      const { document: rawDoc, assetBlobs, missingAssetIds } =
+        await parseProjectZipArchive(file);
       const importedDoc = normalizeRestoredDocument(rawDoc);
       const nextRuntimes = new Map<string, LoadedAssetRuntime>();
 
@@ -848,22 +1564,42 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       const maskMap = await hydrateMasksFromLoadedAssets(importedDoc, nextRuntimes);
 
       get().fragmentCache.clear();
+      get().videoEdgeCache.clear();
+      get().videoPool.dispose();
       set({
         document: importedDoc,
         history: createHistoryState(60),
         assets: nextRuntimes,
         masks: maskMap,
+        missingMediaAssetIds: missingAssetIds,
+        playheadTick: 0,
+        selectedKeyframe: null,
         selectedLayerIds:
           importedDoc.layers.length > 0
             ? [importedDoc.layers[importedDoc.layers.length - 1].id]
             : [],
+        selectedClipIds:
+          importedDoc.timeline && importedDoc.timeline.videoClips.length > 0
+            ? [importedDoc.timeline.videoClips[importedDoc.timeline.videoClips.length - 1].id]
+            : [],
         activeMaskTarget: { kind: 'global' },
+        activeGradientSession: null,
+        activeCutoutStampSession: null,
+        wandFeedback: null,
         activeStroke: [],
         queuedRipStrokes: [],
       });
       get().fitCanvasToViewport();
       await saveActiveProjectToDb(importedDoc);
-      get().pushToast(`Opened project "${importedDoc.name}"`, 'success');
+      void get().refreshStorageQuota();
+      if (missingAssetIds.length > 0) {
+        get().pushToast(
+          `Opened "${importedDoc.name}" — ${missingAssetIds.length} external media file(s) need relinking`,
+          'info'
+        );
+      } else {
+        get().pushToast(`Opened project "${importedDoc.name}"`, 'success');
+      }
     } catch (err) {
       get().pushToast(
         err instanceof Error ? err.message : 'Failed to read .ravenscrap.zip archive',
@@ -1090,17 +1826,32 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     );
   },
 
-  // --- Masking & Brush Workflow ---
+  // --- Masking, Brush, Live Gradient & Object Shape Workflow ---
 
   setActiveMaskTarget(target) {
-    set({ activeMaskTarget: target });
+    set({
+      activeMaskTarget: target,
+      activeGradientSession: null,
+      activeCutoutStampSession: null,
+      wandFeedback: null,
+    });
     if (target.kind === 'layer-mask') {
-      // Layer transparency mask starts white (visible), so erasing hides/blends parts intuitively
+      set({ preferredNewMaskKind: 'layer-mask' });
+      // Layer transparency mask starts 100% white (visible): erasing/fading/punching blends non-destructively!
       get().setToolParam('mask-brush', 'brushMode', 'erase');
+      get().setToolParam('mask-gradient', 'gradientMode', 'subtract');
+      get().setToolParam('mask-object', 'booleanMode', 'replace');
     } else if (target.kind === 'adjustment-mask') {
-      // Local adjustment mask starts black (empty), so painting reveals the adjustment
+      set({ preferredNewMaskKind: 'adjustment-mask' });
+      // Local adjustment mask starts 0% black (empty): painting/adding reveals the adjustment!
       get().setToolParam('mask-brush', 'brushMode', 'paint');
+      get().setToolParam('mask-gradient', 'gradientMode', 'add');
+      get().setToolParam('mask-object', 'booleanMode', 'add');
     }
+  },
+
+  setPreferredNewMaskKind(kind) {
+    set({ preferredNewMaskKind: kind });
   },
 
   setShowMaskOverlay(show) {
@@ -1112,7 +1863,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   ensureLayerTransparencyMask(layerId) {
-    const { document: doc, assets, masks } = get();
+    const { document: doc, assets, masks, activeToolId } = get();
     const layer = doc.layers.find((l) => l.id === layerId);
     if (!layer) return null;
 
@@ -1120,7 +1871,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       const existing = masks.get(layer.layerMask.maskId);
       if (existing) {
         get().setActiveMaskTarget({ kind: 'layer-mask' });
-        get().setActiveTool('mask-brush');
+        if (!isMaskingToolId(activeToolId)) {
+          get().setActiveTool('mask-brush');
+        }
         return existing;
       }
     }
@@ -1134,7 +1887,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       id: maskId,
       sourceWidth: srcW,
       sourceHeight: srcH,
-      fillWhite: true, // 100% visible initially; brush with '-' erases non-destructively!
+      fillWhite: true, // 100% visible initially
     });
 
     const nextMasks = new Map(masks);
@@ -1159,7 +1912,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     );
 
     get().setActiveMaskTarget({ kind: 'layer-mask' });
-    get().setActiveTool('mask-brush');
+    if (!isMaskingToolId(get().activeToolId)) {
+      get().setActiveTool('mask-brush');
+    }
     void persistMaskRuntimeAsAsset(mr, get, set);
     return mr;
   },
@@ -1175,7 +1930,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       )
     );
     if (get().activeMaskTarget.kind === 'layer-mask') {
-      set({ activeMaskTarget: { kind: 'global' } });
+      set({
+        activeMaskTarget: { kind: 'global' },
+        activeGradientSession: null,
+        activeCutoutStampSession: null,
+      });
     }
   },
 
@@ -1196,7 +1955,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   addAdjustmentMask(layerId, name) {
-    const { document: doc, assets, masks } = get();
+    const { document: doc, assets, masks, activeToolId } = get();
     const layer = doc.layers.find((l) => l.id === layerId);
     if (!layer) return null;
 
@@ -1212,7 +1971,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       id: maskId,
       sourceWidth: srcW,
       sourceHeight: srcH,
-      fillWhite: false, // Empty black mask ready to brush onto!
+      fillWhite: false, // Empty black mask ready to brush/gradient/select onto!
     });
 
     const nextMasks = new Map(masks);
@@ -1230,7 +1989,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     };
 
     // Smart UX: show Ruby Overlay automatically when creating a fresh neutral adjustment mask
-    // so the user immediately sees their brush strokes on the photo!
     set({ masks: nextMasks, showMaskOverlay: true });
 
     get().dispatchCommand(
@@ -1246,27 +2004,76 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     );
 
     get().setActiveMaskTarget({ kind: 'adjustment-mask', id: adjId });
-    get().setActiveTool('mask-brush');
+    if (!isMaskingToolId(activeToolId)) {
+      get().setActiveTool('mask-brush');
+    }
     void persistMaskRuntimeAsAsset(mr, get, set);
     return newAdj;
   },
 
   removeAdjustmentMask(layerId, adjMaskId) {
     const doc = get().document;
+    const nextLayers = doc.layers.map((l) =>
+      l.id === layerId
+        ? {
+            ...l,
+            adjustmentMasks: (l.adjustmentMasks ?? []).filter((m) => m.id !== adjMaskId),
+          }
+        : l
+    );
+    const nextTimeline = doc.timeline
+      ? {
+          ...doc.timeline,
+          videoClips: doc.timeline.videoClips.map((vc) => {
+            if (!vc.adjustmentMaskKeyframes || !(adjMaskId in vc.adjustmentMaskKeyframes)) {
+              return vc;
+            }
+            const nextAdj = { ...vc.adjustmentMaskKeyframes };
+            delete nextAdj[adjMaskId];
+            return {
+              ...vc,
+              adjustmentMaskKeyframes:
+                Object.keys(nextAdj).length > 0 ? nextAdj : undefined,
+            };
+          }),
+        }
+      : doc.timeline;
+
     get().dispatchCommand(
-      createUpdateLayerCommand(
-        doc,
-        layerId,
-        (l) => ({
-          ...l,
-          adjustmentMasks: (l.adjustmentMasks ?? []).filter((m) => m.id !== adjMaskId),
-        }),
-        'Delete Adjustment Mask'
-      )
+      createDocumentPatchCommand({
+        label: 'Delete Adjustment Mask',
+        beforeDoc: doc,
+        afterDoc: {
+          ...doc,
+          layers: nextLayers,
+          timeline: nextTimeline,
+        },
+      })
     );
     const curTarget = get().activeMaskTarget;
-    if (curTarget.kind === 'adjustment-mask' && curTarget.id === adjMaskId) {
-      set({ activeMaskTarget: { kind: 'global' } });
+    const curSelKf = get().selectedKeyframe;
+    if (
+      (curTarget.kind === 'adjustment-mask' && curTarget.id === adjMaskId) ||
+      curSelKf?.adjustmentMaskId === adjMaskId
+    ) {
+      set((s) => ({
+        activeMaskTarget:
+          curTarget.kind === 'adjustment-mask' && curTarget.id === adjMaskId
+            ? { kind: 'global' }
+            : s.activeMaskTarget,
+        activeGradientSession:
+          curTarget.kind === 'adjustment-mask' && curTarget.id === adjMaskId
+            ? null
+            : s.activeGradientSession,
+        activeCutoutStampSession:
+          curTarget.kind === 'adjustment-mask' && curTarget.id === adjMaskId
+            ? null
+            : s.activeCutoutStampSession,
+        selectedKeyframe:
+          s.selectedKeyframe?.adjustmentMaskId === adjMaskId
+            ? null
+            : s.selectedKeyframe,
+      }));
     }
   },
 
@@ -1291,33 +2098,47 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   fillOrClearMask(maskId, fillWhite) {
     const mr = get().masks.get(maskId);
     if (!mr) return;
+    set({ activeGradientSession: null, activeCutoutStampSession: null });
     const beforeCanvas = cloneMaskCanvas(mr.canvas);
     fillMaskRuntime(mr, fillWhite);
     void get().commitBrushSession(mr, beforeCanvas);
   },
 
-  beginBrushSession(layerId) {
+  beginBrushSession(layerId, preferKindWhenGlobal) {
     const state = get();
     let layer = state.document.layers.find((l) => l.id === layerId);
     if (!layer || layer.locked || !layer.visible) return null;
 
+    if (state.activeGradientSession || state.activeCutoutStampSession) {
+      set({ activeGradientSession: null, activeCutoutStampSession: null });
+    }
+
     let target = state.activeMaskTarget;
 
-    // Smart auto-target: if user starts brushing while on 'global', either select the last
-    // adjustment mask / layer mask, or create "Mask 1" automatically!
     if (target.kind === 'global') {
+      const desiredKind = preferKindWhenGlobal ?? state.preferredNewMaskKind;
       const existingAdj = layer.adjustmentMasks ?? [];
-      if (existingAdj.length > 0) {
-        target = { kind: 'adjustment-mask', id: existingAdj[existingAdj.length - 1].id };
-        state.setActiveMaskTarget(target);
-      } else if (layer.layerMask) {
-        target = { kind: 'layer-mask' };
-        state.setActiveMaskTarget(target);
+
+      if (desiredKind === 'layer-mask') {
+        if (layer.layerMask) {
+          target = { kind: 'layer-mask' };
+          state.setActiveMaskTarget(target);
+        } else {
+          const createdLm = state.ensureLayerTransparencyMask(layerId);
+          if (!createdLm) return null;
+          target = { kind: 'layer-mask' };
+          layer = get().document.layers.find((l) => l.id === layerId)!;
+        }
       } else {
-        const created = state.addAdjustmentMask(layerId);
-        if (!created) return null;
-        target = { kind: 'adjustment-mask', id: created.id };
-        layer = get().document.layers.find((l) => l.id === layerId)!;
+        if (existingAdj.length > 0) {
+          target = { kind: 'adjustment-mask', id: existingAdj[existingAdj.length - 1].id };
+          state.setActiveMaskTarget(target);
+        } else {
+          const created = state.addAdjustmentMask(layerId);
+          if (!created) return null;
+          target = { kind: 'adjustment-mask', id: created.id };
+          layer = get().document.layers.find((l) => l.id === layerId)!;
+        }
       }
     }
 
@@ -1387,12 +2208,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       ctx.drawImage(snap, 0, 0);
       mask.version++;
       mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+      set({ activeGradientSession: null, activeCutoutStampSession: null });
       void persistMaskRuntimeAsAsset(mask, get, set);
     };
 
     const brushCmd: DocumentCommand = {
       id: `brush_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-      label: 'Paint Brush Mask',
+      label: 'Edit Mask',
       timestamp: Date.now(),
       execute(doc) {
         restoreCanvasToMask(afterCanvas);
@@ -1404,7 +2226,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       },
     };
 
-    // Push into Undo history cleanly (afterCanvas is already on mask, so record + persist!)
     const { document: doc, history } = get();
     const nextPast = [...history.past, brushCmd];
     if (nextPast.length > history.maxSteps) {
@@ -1419,8 +2240,909 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     await persistMaskRuntimeAsAsset(mask, get, set);
   },
 
-  toggleLayerVisibility(layerId) {
+  clearActiveGradientSession() {
+    const live = get().liveBrushSession;
+    if (live) live.dispose();
+    set({ activeGradientSession: null, liveBrushSession: null });
+  },
+
+  beginOrResumeGradientSession(layerId, canvasPt, hitRadiusCanvas) {
+    const state = get();
+    const existingGrad = state.activeGradientSession;
+
+    // 1. Check if user grabbed an active handle on the current live gradient gizmo!
+    if (existingGrad && existingGrad.layerId === layerId) {
+      const hitHandle = hitTestGradientGizmo(
+        existingGrad.startCanvas,
+        existingGrad.endCanvas,
+        existingGrad.config.midpoint,
+        canvasPt,
+        hitRadiusCanvas
+      );
+      if (hitHandle) {
+        const layer = state.document.layers.find((l) => l.id === layerId);
+        const mask = state.masks.get(existingGrad.maskId);
+        const asset = layer ? state.assets.get(layer.assetId) : undefined;
+        if (layer && !layer.locked && layer.visible && mask && asset) {
+          const stepBeforeCanvas = cloneMaskCanvas(mask.canvas);
+          const stepBeforeSession: ActiveGradientSession = {
+            ...existingGrad,
+            activeHandle: null,
+          };
+
+          const target = state.activeMaskTarget;
+          try {
+            const dpr =
+              typeof window !== 'undefined'
+                ? Math.min(2.5, window.devicePixelRatio || 1)
+                : 1;
+            const live = new LiveBrushPreviewSession({
+              layer,
+              asset,
+              masks: state.masks,
+              targetKind:
+                target.kind === 'layer-mask' ? 'layer-mask' : 'adjustment-mask',
+              adjustmentMaskId:
+                target.kind === 'adjustment-mask' ? target.id : undefined,
+              viewportZoom: state.camera.zoom,
+              dpr,
+            });
+            set({
+              liveBrushSession: live,
+              activeGradientSession: {
+                ...existingGrad,
+                activeHandle: hitHandle,
+              },
+            });
+          } catch {
+            set({
+              liveBrushSession: null,
+              activeGradientSession: {
+                ...existingGrad,
+                activeHandle: hitHandle,
+              },
+            });
+          }
+
+          return {
+            layer,
+            mask,
+            handle: hitHandle,
+            stepBeforeCanvas,
+            stepBeforeSession,
+            initialStartCanvas: existingGrad.startCanvas,
+            initialEndCanvas: existingGrad.endCanvas,
+          };
+        }
+      }
+    }
+
+    // 2. Otherwise start a brand new live gradient session (using beginBrushSession to resolve/create mask + GPU preview!)
+    const prevSession = existingGrad ? { ...existingGrad, activeHandle: null } : null;
+    const baseSession = get().beginBrushSession(layerId);
+    if (!baseSession) return null;
+
+    const { layer, mask, beforeCanvas } = baseSession;
+    const gradParams = get().toolParamsById['mask-gradient'] ?? {};
+    const config = buildGradientConfigFromToolParams(gradParams);
+    const sessionId = `grad_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+
+    const newGradSession: ActiveGradientSession = {
+      sessionId,
+      layerId: layer.id,
+      maskId: mask.id,
+      baseBeforeCanvas: beforeCanvas,
+      startCanvas: canvasPt,
+      endCanvas: canvasPt,
+      config,
+      activeHandle: 'end',
+    };
+
+    set({ activeGradientSession: newGradSession });
+
+    return {
+      layer,
+      mask,
+      handle: 'new',
+      stepBeforeCanvas: cloneMaskCanvas(beforeCanvas),
+      stepBeforeSession: prevSession,
+      initialStartCanvas: canvasPt,
+      initialEndCanvas: canvasPt,
+    };
+  },
+
+  updateLiveGradientDrag({ startCanvas, endCanvas, midpoint, activeHandle }) {
+    const gradSession = get().activeGradientSession;
+    if (!gradSession) return;
+    const layer = get().document.layers.find((l) => l.id === gradSession.layerId);
+    const mask = get().masks.get(gradSession.maskId);
+    if (!layer || !mask) return;
+
+    const nextConfig: MaskGradientConfig =
+      midpoint !== undefined
+        ? { ...gradSession.config, midpoint }
+        : gradSession.config;
+
+    const nextSession: ActiveGradientSession = {
+      ...gradSession,
+      startCanvas,
+      endCanvas,
+      config: nextConfig,
+      activeHandle,
+    };
+
+    renderGradientOnMask({
+      mask,
+      baseBeforeCanvas: gradSession.baseBeforeCanvas,
+      layerTransform: layer.transform,
+      startCanvas,
+      endCanvas,
+      config: nextConfig,
+    });
+
+    set((s) => ({
+      activeGradientSession: nextSession,
+      brushRenderTick: s.brushRenderTick + 1,
+      toolParamsById:
+        midpoint !== undefined
+          ? {
+              ...s.toolParamsById,
+              'mask-gradient': {
+                ...(s.toolParamsById['mask-gradient'] ?? {}),
+                midpoint: Math.round(midpoint * 100),
+              },
+            }
+          : s.toolParamsById,
+    }));
+  },
+
+  async commitGradientDrag(stepBeforeCanvas, stepBeforeSession) {
+    const live = get().liveBrushSession;
+    if (live) {
+      live.dispose();
+    }
+    const gradSession = get().activeGradientSession;
+    if (!gradSession) {
+      set({ liveBrushSession: null });
+      return;
+    }
+
+    const settledSession: ActiveGradientSession = {
+      ...gradSession,
+      activeHandle: null,
+    };
+    set({
+      liveBrushSession: null,
+      activeGradientSession: settledSession,
+    });
+
+    const mask = get().masks.get(gradSession.maskId);
+    if (!mask) return;
+
+    mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+    const afterCanvas = cloneMaskCanvas(mask.canvas);
+
+    const restoreState = (
+      snap: HTMLCanvasElement,
+      sess: ActiveGradientSession | null
+    ) => {
+      const ctx = mask.canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, mask.width, mask.height);
+        ctx.drawImage(snap, 0, 0);
+        mask.version++;
+        mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+      }
+      set({
+        activeGradientSession:
+          get().activeToolId === 'mask-gradient' ? sess : null,
+      });
+      void persistMaskRuntimeAsAsset(mask, get, set);
+    };
+
+    const gradCmd: DocumentCommand = {
+      id: `gradd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      label: 'Mask Gradient',
+      timestamp: Date.now(),
+      execute(doc) {
+        restoreState(afterCanvas, settledSession);
+        return { ...doc, updatedAt: Date.now() };
+      },
+      undo(doc) {
+        restoreState(stepBeforeCanvas, stepBeforeSession);
+        return { ...doc, updatedAt: Date.now() };
+      },
+    };
+
+    const { document: doc, history } = get();
+    const nextPast = [...history.past, gradCmd];
+    if (nextPast.length > history.maxSteps) {
+      nextPast.splice(0, nextPast.length - history.maxSteps);
+    }
+    set((s) => ({
+      history: { ...history, past: nextPast, future: [] },
+      brushRenderTick: s.brushRenderTick + 1,
+      document: { ...doc, updatedAt: Date.now() },
+    }));
+
+    await persistMaskRuntimeAsAsset(mask, get, set);
+  },
+
+  beginMagicWandSession(layerId, seedCanvasPt, altKey) {
+    // Capture user's chosen booleanMode BEFORE beginBrushSession auto-creates/targets a mask!
+    const preObjParams = get().toolParamsById['mask-object'] ?? {};
+    const rawBool = String(preObjParams.booleanMode ?? 'replace') as MaskBooleanMode;
+
+    const base = get().beginBrushSession(layerId, get().preferredNewMaskKind);
+    if (!base) return null;
+    const { layer, mask, beforeCanvas } = base;
+    const asset = get().assets.get(layer.assetId);
+    if (!asset) return null;
+
+    // Restore user's chosen booleanMode in case setActiveMaskTarget altered it
+    if (get().toolParamsById['mask-object']?.booleanMode !== rawBool) {
+      set((s) => ({
+        toolParamsById: {
+          ...s.toolParamsById,
+          'mask-object': {
+            ...(s.toolParamsById['mask-object'] ?? {}),
+            booleanMode: rawBool,
+          },
+        },
+      }));
+    }
+
+    const objParams = get().toolParamsById['mask-object'] ?? {};
+    const effectiveMode: MaskBooleanMode = altKey
+      ? rawBool === 'subtract'
+        ? 'add'
+        : 'subtract'
+      : rawBool;
+    const initialTolerance = Number(objParams.tolerance ?? 24);
+    const edgeWeight = Number(objParams.edgeAwareness ?? 60) / 100;
+    const contiguous = Boolean(objParams.contiguous ?? true);
+    const featherCanvasPx = Number(objParams.feather ?? 1);
+
+    const scaleAvg = Math.max(
+      0.05,
+      (layer.transform.scaleX + layer.transform.scaleY) * 0.5
+    );
+    const maskPerSource =
+      (mask.width / Math.max(1, mask.sourceWidth) +
+        mask.height / Math.max(1, mask.sourceHeight)) *
+      0.5;
+    const featherMaskPx = (featherCanvasPx * maskPerSource) / scaleAvg;
+
+    const seedSourcePt = canvasToSource(seedCanvasPt, layer.transform);
+    const wandSession = new MagicWandFloodSession({
+      layer,
+      asset,
+      mask,
+      seedSourcePt,
+      edgeWeight,
+      contiguous,
+    });
+
+    wandSession.applyAtTolerance({
+      mask,
+      baseBeforeCanvas: beforeCanvas,
+      tolerance0to100: initialTolerance,
+      mode: effectiveMode,
+      featherMaskPx,
+    });
+
+    set((s) => ({
+      wandFeedback: {
+        seedCanvas: seedCanvasPt,
+        currentCanvas: seedCanvasPt,
+        tolerance: initialTolerance,
+        mode: effectiveMode,
+      },
+      brushRenderTick: s.brushRenderTick + 1,
+    }));
+
+    return {
+      layer,
+      mask,
+      beforeCanvas,
+      wandSession,
+      mode: effectiveMode,
+      initialTolerance,
+      featherMaskPx,
+    };
+  },
+
+  updateMagicWandDrag({
+    mask,
+    beforeCanvas,
+    wandSession,
+    seedCanvas,
+    currentCanvas,
+    tolerance,
+    mode,
+    featherMaskPx,
+  }) {
+    wandSession.applyAtTolerance({
+      mask,
+      baseBeforeCanvas: beforeCanvas,
+      tolerance0to100: tolerance,
+      mode,
+      featherMaskPx,
+    });
+
+    set((s) => ({
+      wandFeedback: {
+        seedCanvas,
+        currentCanvas,
+        tolerance,
+        mode,
+      },
+      brushRenderTick: s.brushRenderTick + 1,
+    }));
+  },
+
+  async commitMagicWandSession(mask, beforeCanvas, wandSession, finalTolerance) {
+    wandSession.dispose();
+    set((s) => ({
+      wandFeedback: null,
+      toolParamsById: {
+        ...s.toolParamsById,
+        'mask-object': {
+          ...(s.toolParamsById['mask-object'] ?? {}),
+          tolerance: Math.round(finalTolerance),
+        },
+      },
+    }));
+    await get().commitBrushSession(mask, beforeCanvas);
+  },
+
+  applyCanvasPolygonToMask(canvasLoop, altKey = false) {
+    if (canvasLoop.length < 3) return;
+    const { document: doc, selectedLayerIds } = get();
+
+    let targetLayerId =
+      selectedLayerIds.length > 0
+        ? selectedLayerIds[selectedLayerIds.length - 1]
+        : null;
+
+    if (!targetLayerId) {
+      const midX = canvasLoop.reduce((s, p) => s + p[0], 0) / canvasLoop.length;
+      const midY = canvasLoop.reduce((s, p) => s + p[1], 0) / canvasLoop.length;
+      const hit =
+        hitTestLayers(doc, [midX, midY], false) ??
+        canvasLoop.map((pt) => hitTestLayers(doc, pt, false)).find(Boolean) ??
+        null;
+      if (hit) {
+        get().selectLayers([hit.id]);
+        targetLayerId = hit.id;
+      }
+    }
+
+    if (!targetLayerId) {
+      get().pushToast('Select or draw over an unlocked photo piece to mask it', 'info');
+      return;
+    }
+
+    const preObjParams = get().toolParamsById['mask-object'] ?? {};
+    const rawBool = String(preObjParams.booleanMode ?? 'replace') as MaskBooleanMode;
+    const featherCanvasPx = Number(preObjParams.feather ?? 1);
+
+    const base = get().beginBrushSession(targetLayerId, get().preferredNewMaskKind);
+    if (!base) return;
+    const { layer, mask, beforeCanvas } = base;
+
+    if (get().toolParamsById['mask-object']?.booleanMode !== rawBool) {
+      set((s) => ({
+        toolParamsById: {
+          ...s.toolParamsById,
+          'mask-object': {
+            ...(s.toolParamsById['mask-object'] ?? {}),
+            booleanMode: rawBool,
+          },
+        },
+      }));
+    }
+
+    const effectiveMode: MaskBooleanMode = altKey
+      ? rawBool === 'subtract'
+        ? 'add'
+        : 'subtract'
+      : rawBool;
+
+    stampCanvasPolygonOnMask({
+      canvasLoop,
+      targetLayerTransform: layer.transform,
+      targetMask: mask,
+      baseBeforeCanvas: beforeCanvas,
+      mode: effectiveMode,
+      featherCanvasPx,
+    });
+
+    void get().commitBrushSession(mask, beforeCanvas);
+  },
+
+  applyLayerSilhouetteToMask({
+    targetLayerId,
+    sourceLayerId,
+    mode,
+    includeCraftEdge = false,
+    offsetCanvasPx = 0,
+    featherCanvasPx = 0,
+  }) {
     const doc = get().document;
+    const sourceLayer = doc.layers.find((l) => l.id === sourceLayerId);
+    if (!sourceLayer) return;
+    const sourceAsset = get().assets.get(sourceLayer.assetId);
+    if (!sourceAsset) return;
+
+    const prevStampSession = get().activeCutoutStampSession;
+    const base = get().beginBrushSession(targetLayerId, get().preferredNewMaskKind);
+    if (!base) {
+      get().pushToast(
+        'Unlock and show the target photo piece first before stamping a cutout mask',
+        'warning'
+      );
+      return;
+    }
+    const { layer: targetLayer, mask: targetMask, beforeCanvas } = base;
+
+    // Dispose immediate brush preview session; LiveBrushPreviewSession spins up during handle drags
+    const live = get().liveBrushSession;
+    if (live) {
+      live.dispose();
+    }
+
+    const { transform: stampTransform, wasAutoFitted } =
+      computeInitialStampTransform(sourceLayer, targetLayer);
+
+    const preparedBuffer = prepareLayerSilhouetteBuffer({
+      sourceLayer,
+      sourceAsset,
+      targetMaskId: targetMask.id,
+      masks: get().masks,
+      stampTransform,
+      includeCraftEdge,
+      offsetCanvasPx,
+      featherCanvasPx,
+    });
+
+    projectPreparedSilhouetteToMask({
+      prepared: preparedBuffer,
+      stampTransform,
+      targetLayerTransform: targetLayer.transform,
+      targetMask,
+      baseBeforeCanvas: beforeCanvas,
+      mode,
+    });
+
+    targetMask.thumbUrl = renderMaskThumbnail(targetMask.canvas);
+    const afterCanvas = cloneMaskCanvas(targetMask.canvas);
+
+    const sessionId = `cstamp_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+    const settledSession: ActiveCutoutStampSession = {
+      sessionId,
+      targetLayerId: targetLayer.id,
+      sourceLayerId: sourceLayer.id,
+      maskId: targetMask.id,
+      baseBeforeCanvas: beforeCanvas,
+      preparedBuffer,
+      stampTransform,
+      mode,
+      includeCraftEdge,
+      offsetCanvasPx,
+      featherCanvasPx,
+    };
+
+    const objTool = toolRegistry.get('mask-object');
+    const existingObjParams =
+      get().toolParamsById['mask-object'] ??
+      (objTool ? getDefaultParams(objTool.paramsSchema) : {});
+
+    set((s) => ({
+      liveBrushSession: null,
+      activeToolId: 'mask-object',
+      inspectorTab: 'masks',
+      activeGradientSession: null,
+      activeCutoutStampSession: settledSession,
+      toolParamsById: {
+        ...s.toolParamsById,
+        'mask-object': {
+          ...existingObjParams,
+          objectMethod: 'cutout',
+          booleanMode: mode,
+        },
+      },
+    }));
+
+    const restoreStampState = (
+      snap: HTMLCanvasElement,
+      sess: ActiveCutoutStampSession | null
+    ) => {
+      const ctx = targetMask.canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, targetMask.width, targetMask.height);
+        ctx.drawImage(snap, 0, 0);
+        targetMask.version++;
+        targetMask.thumbUrl = renderMaskThumbnail(targetMask.canvas);
+      }
+      set({
+        activeCutoutStampSession:
+          get().activeToolId === 'mask-object' ? sess : null,
+      });
+      void persistMaskRuntimeAsAsset(targetMask, get, set);
+    };
+
+    const stampCmd: DocumentCommand = {
+      id: `stamp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      label: 'Stamp Cutout Shape Mask',
+      timestamp: Date.now(),
+      execute(d) {
+        restoreStampState(afterCanvas, settledSession);
+        return { ...d, updatedAt: Date.now() };
+      },
+      undo(d) {
+        restoreStampState(beforeCanvas, prevStampSession);
+        return { ...d, updatedAt: Date.now() };
+      },
+    };
+
+    const { document: latestDoc, history } = get();
+    const nextPast = [...history.past, stampCmd];
+    if (nextPast.length > history.maxSteps) {
+      nextPast.splice(0, nextPast.length - history.maxSteps);
+    }
+    set((s) => ({
+      history: { ...history, past: nextPast, future: [] },
+      brushRenderTick: s.brushRenderTick + 1,
+      document: { ...latestDoc, updatedAt: Date.now() },
+    }));
+
+    void persistMaskRuntimeAsAsset(targetMask, get, set);
+
+    const actionVerb =
+      mode === 'subtract'
+        ? 'Punched out'
+        : mode === 'intersect'
+          ? 'Clipped mask to'
+          : mode === 'add'
+            ? 'Added shape of'
+            : 'Masked to shape of';
+    const srcLabel =
+      sourceLayer.id === targetLayer.id ? 'Own Cutout / Alpha' : sourceLayer.name;
+    get().pushToast(
+      wasAutoFitted
+        ? `${actionVerb} "${srcLabel}" (centered to fit — drag cyan handles to move/resize)`
+        : `${actionVerb} "${srcLabel}" — drag cyan handles on canvas to move/resize`,
+      'success'
+    );
+  },
+
+  clearActiveCutoutStampSession() {
+    const live = get().liveBrushSession;
+    if (live) live.dispose();
+    set({ activeCutoutStampSession: null, liveBrushSession: null });
+  },
+
+  beginCutoutStampTransformDrag() {
+    const state = get();
+    const sess = state.activeCutoutStampSession;
+    if (!sess) return null;
+    const layer = state.document.layers.find((l) => l.id === sess.targetLayerId);
+    const mask = state.masks.get(sess.maskId);
+    const asset = layer ? state.assets.get(layer.assetId) : undefined;
+    if (!layer || layer.locked || !layer.visible || !mask || !asset) return null;
+
+    const stepBeforeCanvas = cloneMaskCanvas(mask.canvas);
+    const stepBeforeSession: ActiveCutoutStampSession = { ...sess };
+    const target = state.activeMaskTarget;
+
+    try {
+      const dpr =
+        typeof window !== 'undefined'
+          ? Math.min(2.5, window.devicePixelRatio || 1)
+          : 1;
+      const live = new LiveBrushPreviewSession({
+        layer,
+        asset,
+        masks: state.masks,
+        targetKind: target.kind === 'layer-mask' ? 'layer-mask' : 'adjustment-mask',
+        adjustmentMaskId: target.kind === 'adjustment-mask' ? target.id : undefined,
+        viewportZoom: state.camera.zoom,
+        dpr,
+      });
+      set({ liveBrushSession: live });
+    } catch {
+      set({ liveBrushSession: null });
+    }
+
+    return {
+      mask,
+      stepBeforeCanvas,
+      stepBeforeSession,
+      initialStampTransform: sess.stampTransform,
+    };
+  },
+
+  updateCutoutStampTransformLive(updater) {
+    const sess = get().activeCutoutStampSession;
+    if (!sess) return;
+    const targetLayer = get().document.layers.find(
+      (l) => l.id === sess.targetLayerId
+    );
+    const targetMask = get().masks.get(sess.maskId);
+    if (!targetLayer || !targetMask) return;
+
+    const nextTransform = updater(sess.stampTransform);
+    const nextSession: ActiveCutoutStampSession = {
+      ...sess,
+      stampTransform: nextTransform,
+    };
+
+    projectPreparedSilhouetteToMask({
+      prepared: sess.preparedBuffer,
+      stampTransform: nextTransform,
+      targetLayerTransform: targetLayer.transform,
+      targetMask,
+      baseBeforeCanvas: sess.baseBeforeCanvas,
+      mode: sess.mode,
+    });
+
+    set((s) => ({
+      activeCutoutStampSession: nextSession,
+      brushRenderTick: s.brushRenderTick + 1,
+    }));
+  },
+
+  async commitCutoutStampTransformDrag(stepBeforeCanvas, stepBeforeSession) {
+    const live = get().liveBrushSession;
+    if (live) live.dispose();
+
+    const sess = get().activeCutoutStampSession;
+    if (!sess) {
+      set({ liveBrushSession: null });
+      return;
+    }
+
+    const settledSession: ActiveCutoutStampSession = { ...sess };
+    set({
+      liveBrushSession: null,
+      activeCutoutStampSession: settledSession,
+    });
+
+    const mask = get().masks.get(sess.maskId);
+    if (!mask) return;
+
+    mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+    const afterCanvas = cloneMaskCanvas(mask.canvas);
+
+    const restoreState = (
+      snap: HTMLCanvasElement,
+      restoredSess: ActiveCutoutStampSession | null
+    ) => {
+      const ctx = mask.canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, mask.width, mask.height);
+        ctx.drawImage(snap, 0, 0);
+        mask.version++;
+        mask.thumbUrl = renderMaskThumbnail(mask.canvas);
+      }
+      set({
+        activeCutoutStampSession:
+          get().activeToolId === 'mask-object' ? restoredSess : null,
+      });
+      void persistMaskRuntimeAsAsset(mask, get, set);
+    };
+
+    const dragCmd: DocumentCommand = {
+      id: `stampd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      label: 'Transform Cutout Mask',
+      timestamp: Date.now(),
+      execute(d) {
+        restoreState(afterCanvas, settledSession);
+        return { ...d, updatedAt: Date.now() };
+      },
+      undo(d) {
+        restoreState(stepBeforeCanvas, stepBeforeSession);
+        return { ...d, updatedAt: Date.now() };
+      },
+    };
+
+    const { document: doc, history } = get();
+    const nextPast = [...history.past, dragCmd];
+    if (nextPast.length > history.maxSteps) {
+      nextPast.splice(0, nextPast.length - history.maxSteps);
+    }
+    set((s) => ({
+      history: { ...history, past: nextPast, future: [] },
+      brushRenderTick: s.brushRenderTick + 1,
+      document: { ...doc, updatedAt: Date.now() },
+    }));
+
+    await persistMaskRuntimeAsAsset(mask, get, set);
+  },
+
+  updateActiveCutoutStampOptions(patch, coalesceKey) {
+    const sess = get().activeCutoutStampSession;
+    if (!sess) return;
+
+    const doc = get().document;
+    const targetLayer = doc.layers.find((l) => l.id === sess.targetLayerId);
+    const sourceLayer = doc.layers.find((l) => l.id === sess.sourceLayerId);
+    const sourceAsset = sourceLayer
+      ? get().assets.get(sourceLayer.assetId)
+      : undefined;
+    const targetMask = get().masks.get(sess.maskId);
+    if (!targetLayer || !sourceLayer || !sourceAsset || !targetMask) return;
+
+    const beforeSnap = cloneMaskCanvas(targetMask.canvas);
+    const beforeSess: ActiveCutoutStampSession = { ...sess };
+
+    const nextMode = patch.mode ?? sess.mode;
+    const nextCraftEdge = patch.includeCraftEdge ?? sess.includeCraftEdge;
+    const nextOffset = patch.offsetCanvasPx ?? sess.offsetCanvasPx;
+    const nextFeather = patch.featherCanvasPx ?? sess.featherCanvasPx;
+    const nextTransform =
+      patch.placementPreset === 'fit'
+        ? computeFittedStampTransform(sourceLayer, targetLayer)
+        : patch.placementPreset === 'canvas'
+          ? computeCanvasAlignedStampTransform(sourceLayer)
+          : sess.stampTransform;
+
+    const needsBufferRebuild =
+      nextCraftEdge !== sess.includeCraftEdge ||
+      nextOffset !== sess.offsetCanvasPx ||
+      nextFeather !== sess.featherCanvasPx ||
+      patch.placementPreset !== undefined;
+
+    const nextPrepared = needsBufferRebuild
+      ? prepareLayerSilhouetteBuffer({
+          sourceLayer,
+          sourceAsset,
+          targetMaskId: targetMask.id,
+          masks: get().masks,
+          stampTransform: nextTransform,
+          includeCraftEdge: nextCraftEdge,
+          offsetCanvasPx: nextOffset,
+          featherCanvasPx: nextFeather,
+        })
+      : sess.preparedBuffer;
+
+    projectPreparedSilhouetteToMask({
+      prepared: nextPrepared,
+      stampTransform: nextTransform,
+      targetLayerTransform: targetLayer.transform,
+      targetMask,
+      baseBeforeCanvas: sess.baseBeforeCanvas,
+      mode: nextMode,
+    });
+    targetMask.thumbUrl = renderMaskThumbnail(targetMask.canvas);
+    const afterSnap = cloneMaskCanvas(targetMask.canvas);
+
+    const updatedSess: ActiveCutoutStampSession = {
+      ...sess,
+      preparedBuffer: nextPrepared,
+      stampTransform: nextTransform,
+      mode: nextMode,
+      includeCraftEdge: nextCraftEdge,
+      offsetCanvasPx: nextOffset,
+      featherCanvasPx: nextFeather,
+    };
+
+    const restoreMaskAndSession = (
+      snap: HTMLCanvasElement,
+      restoredSess: ActiveCutoutStampSession | null
+    ) => {
+      const ctx = targetMask.canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, targetMask.width, targetMask.height);
+        ctx.drawImage(snap, 0, 0);
+        targetMask.version++;
+        targetMask.thumbUrl = renderMaskThumbnail(targetMask.canvas);
+      }
+      set((s) => ({
+        activeCutoutStampSession:
+          get().activeToolId === 'mask-object' ? restoredSess : null,
+        toolParamsById: restoredSess
+          ? {
+              ...s.toolParamsById,
+              'mask-object': {
+                ...(s.toolParamsById['mask-object'] ?? {}),
+                booleanMode: restoredSess.mode,
+              },
+            }
+          : s.toolParamsById,
+      }));
+      schedulePersistMaskRuntimeAsAsset(targetMask, get, set);
+    };
+
+    const buildOptCmd = (
+      snapB: HTMLCanvasElement,
+      sessB: ActiveCutoutStampSession | null,
+      snapA: HTMLCanvasElement,
+      sessA: ActiveCutoutStampSession | null,
+      ts: number,
+      skipFirstExec: boolean
+    ): DocumentCommand => {
+      let isFirst = skipFirstExec;
+      return {
+        id: `stampo_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        label: 'Adjust Cutout Mask',
+        coalesceKey,
+        timestamp: ts,
+        execute(d) {
+          if (isFirst) {
+            isFirst = false;
+          } else {
+            restoreMaskAndSession(snapA, sessA);
+          }
+          return { ...d, updatedAt: Date.now() };
+        },
+        undo(d) {
+          restoreMaskAndSession(snapB, sessB);
+          return { ...d, updatedAt: Date.now() };
+        },
+        merge() {
+          const latestSnap = cloneMaskCanvas(targetMask.canvas);
+          const latestSess = get().activeCutoutStampSession
+            ? { ...get().activeCutoutStampSession! }
+            : sessA;
+          return buildOptCmd(
+            snapB,
+            sessB,
+            latestSnap,
+            latestSess,
+            Date.now(),
+            false
+          );
+        },
+      };
+    };
+
+    set((s) => ({
+      activeCutoutStampSession: updatedSess,
+      toolParamsById: {
+        ...s.toolParamsById,
+        'mask-object': {
+          ...(s.toolParamsById['mask-object'] ?? {}),
+          booleanMode: nextMode,
+        },
+      },
+    }));
+
+    const cmd = buildOptCmd(
+      beforeSnap,
+      beforeSess,
+      afterSnap,
+      updatedSess,
+      Date.now(),
+      true
+    );
+    const res = applyCommandWithHistory(get().document, get().history, cmd);
+    set((s) => ({
+      document: res.doc,
+      history: res.history,
+      brushRenderTick: s.brushRenderTick + 1,
+    }));
+    schedulePersistMaskRuntimeAsAsset(targetMask, get, set);
+  },
+
+  toggleLayerVisibility(layerId) {
+    const { document: doc, workspaceMode } = get();
+    if (workspaceMode === 'video') {
+      get().dispatchCommand(
+        createUpdateLayerCommand(
+          doc,
+          layerId,
+          (l) => ({ ...l, visibleInVideo: !(l.visibleInVideo ?? true) }),
+          'Toggle Video Layer Visibility'
+        )
+      );
+      return;
+    }
     get().dispatchCommand(
       createUpdateLayerCommand(
         doc,
@@ -1455,8 +3177,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     if (selectedLayerIds.length === 0) return;
     const targetId = selectedLayerIds[selectedLayerIds.length - 1];
     const newId = `layer_dup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    get().dispatchCommand(createDuplicateLayerCommand(doc, targetId, newId));
-    set({ selectedLayerIds: [newId], activeMaskTarget: { kind: 'global' } });
+    const rawAfter = createDuplicateLayerCommand(doc, targetId, newId).execute(doc);
+    const synced = syncTimelineWithLayers(rawAfter);
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: 'Duplicate Piece',
+        beforeDoc: doc,
+        afterDoc: synced,
+      })
+    );
+    const matchingClip = get().document.timeline?.videoClips.find((c) => c.layerId === newId);
+    set({
+      selectedLayerIds: [newId],
+      selectedClipIds: matchingClip ? [matchingClip.id] : [],
+      activeMaskTarget: { kind: 'global' },
+    });
   },
 
   deleteSelectedLayers() {
@@ -1466,7 +3201,15 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       .filter((l) => selectedLayerIds.includes(l.id) && !l.locked)
       .map((l) => l.id);
     if (unlockedIds.length === 0) return;
-    get().dispatchCommand(createDeleteLayersCommand(doc, unlockedIds));
+    const rawAfter = createDeleteLayersCommand(doc, unlockedIds).execute(doc);
+    const synced = syncTimelineWithLayers(rawAfter);
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: unlockedIds.length === 1 ? 'Delete Piece' : `Delete ${unlockedIds.length} Pieces`,
+        beforeDoc: doc,
+        afterDoc: synced,
+      })
+    );
   },
 
   reorderLayer(fromIndex, toIndex) {
@@ -1525,55 +3268,135 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   applyClosedLoopCut(canvasLoop, mode) {
-    const { document: doc, selectedLayerIds, camera } = get();
+    const { document: doc, selectedLayerIds, camera, workspaceMode, playheadTick } = get();
     if (canvasLoop.length < 3) return;
 
-    let candidateLayers = doc.layers.filter(
-      (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
+    const isVideo = workspaceMode === 'video';
+    const evalFrame = isVideo ? evaluateVideoFrameAtTick(doc, playheadTick) : null;
+    const evalByLayerId = new Map(
+      (evalFrame?.videoClips ?? []).map((ev) => [ev.layer.id, ev])
     );
+
+    let candidateLayers: FragmentLayer[] = isVideo
+      ? (evalFrame?.videoClips ?? [])
+          .filter(
+            (ev) =>
+              selectedLayerIds.includes(ev.layer.id) &&
+              !ev.layer.locked &&
+              !ev.track.locked
+          )
+          .map((ev) => ev.layer)
+      : doc.layers.filter(
+          (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
+        );
 
     if (candidateLayers.length === 0) {
       const midX = canvasLoop.reduce((s, p) => s + p[0], 0) / canvasLoop.length;
       const midY = canvasLoop.reduce((s, p) => s + p[1], 0) / canvasLoop.length;
-      const hit =
-        hitTestLayers(doc, [midX, midY]) ??
-        canvasLoop.map((pt) => hitTestLayers(doc, pt)).find(Boolean) ??
-        null;
+      const hit = isVideo && evalFrame
+        ? (hitTestVideoClips(evalFrame, [midX, midY])?.layer ??
+            canvasLoop.map((pt) => hitTestVideoClips(evalFrame, pt)?.layer).find(Boolean) ??
+            null)
+        : (hitTestLayers(doc, [midX, midY]) ??
+            canvasLoop.map((pt) => hitTestLayers(doc, pt)).find(Boolean) ??
+            null);
       if (hit) candidateLayers = [hit];
     }
 
     if (candidateLayers.length === 0) {
-      get().pushToast('Draw over an unlocked photo piece to cut it', 'info');
+      get().pushToast('Draw over an unlocked piece to cut it', 'info');
       return;
     }
 
     const eps = 1.4 / Math.max(0.1, camera.zoom);
     let anyCut = false;
-    let workingLayers = doc.layers.slice();
+    let workingDoc: ProjectDocument = { ...doc, layers: doc.layers.slice() };
     const newSelection: string[] = [];
 
     for (const target of candidateLayers) {
-      const idx = workingLayers.findIndex((l) => l.id === target.id);
+      const idx = workingDoc.layers.findIndex((l) => l.id === target.id);
       if (idx === -1) continue;
+
+      const ev = evalByLayerId.get(target.id);
+      const cutInputLayer: FragmentLayer =
+        isVideo && ev ? { ...target, transform: ev.transform } : target;
+
       const res = performClosedLoopCutout({
-        layer: target,
+        layer: cutInputLayer,
         canvasLoop,
         mode,
         simplifyEpsilonCanvas: eps,
       });
       if (res.didCut) {
         anyCut = true;
-        workingLayers = [
-          ...workingLayers.slice(0, idx),
-          ...res.replacementLayers,
-          ...workingLayers.slice(idx + 1),
-        ];
+        const tl = workingDoc.timeline;
+        const videoNudges: Record<string, Point2D> = {};
+
+        const finalReplacements = res.replacementLayers.map((child) => {
+          if (isVideo && ev && tl) {
+            // Measure separation nudge applied in Video space relative to pure anchor re-centering
+            const exactVideoPos = sourceToCanvas(
+              [child.transform.anchorX, child.transform.anchorY],
+              ev.transform
+            );
+            videoNudges[child.id] = [
+              child.transform.x - exactVideoPos[0],
+              child.transform.y - exactVideoPos[1],
+            ];
+
+            if (child === cutInputLayer) {
+              return target;
+            }
+
+            if (ev.clip.syncTransformWithPhoto) {
+              return {
+                ...child,
+                transform: videoTransformToPhotoTransform(
+                  child.transform,
+                  doc.canvas.width,
+                  doc.canvas.height,
+                  tl.width,
+                  tl.height
+                ),
+              };
+            }
+
+            // Detached clip: preserve parent Photo Studio layout untouched via exact anchor re-centering
+            const exactPhotoPos = sourceToCanvas(
+              [child.transform.anchorX, child.transform.anchorY],
+              target.transform
+            );
+            return {
+              ...child,
+              transform: {
+                ...target.transform,
+                anchorX: child.transform.anchorX,
+                anchorY: child.transform.anchorY,
+                x: exactPhotoPos[0],
+                y: exactPhotoPos[1],
+              },
+            };
+          }
+          return child;
+        });
+
+        workingDoc = {
+          ...workingDoc,
+          layers: [
+            ...workingDoc.layers.slice(0, idx),
+            ...finalReplacements,
+            ...workingDoc.layers.slice(idx + 1),
+          ],
+        };
+        workingDoc = reconcileClipsAfterLayerSplit(workingDoc, target, finalReplacements, {
+          videoNudgesByLayerId: videoNudges,
+        });
         newSelection.push(...res.selectedIds);
       }
     }
 
     if (!anyCut) {
-      get().pushToast('Cut path did not overlap the target photo piece', 'info');
+      get().pushToast('Cut path did not overlap the target piece', 'info');
       return;
     }
 
@@ -1581,15 +3404,28 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       createDocumentPatchCommand({
         label: 'Cut Out Piece',
         beforeDoc: doc,
-        afterDoc: { ...doc, layers: workingLayers },
+        afterDoc: workingDoc,
       })
     );
-    set({ selectedLayerIds: newSelection, activeMaskTarget: { kind: 'global' } });
+    get().selectLayers(newSelection);
   },
 
   applyRipStrokes(strokes) {
-    const { document: doc, selectedLayerIds, toolParamsById, camera } = get();
+    const {
+      document: doc,
+      selectedLayerIds,
+      toolParamsById,
+      camera,
+      workspaceMode,
+      playheadTick,
+    } = get();
     if (strokes.length === 0) return;
+
+    const isVideo = workspaceMode === 'video';
+    const evalFrame = isVideo ? evaluateVideoFrameAtTick(doc, playheadTick) : null;
+    const evalByLayerId = new Map(
+      (evalFrame?.videoClips ?? []).map((ev) => [ev.layer.id, ev])
+    );
 
     const ripParams = toolParamsById['rip-line'] ?? {};
     const scope = String(ripParams.targetScope ?? 'selected-or-top');
@@ -1599,18 +3435,38 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     let targets: FragmentLayer[] = [];
 
     if (scope === 'all-hit') {
-      targets = doc.layers.filter((l) => l.visible && !l.locked);
+      targets = isVideo
+        ? (evalFrame?.videoClips ?? [])
+            .filter((ev) => !ev.layer.locked && !ev.track.locked)
+            .map((ev) => ev.layer)
+        : doc.layers.filter((l) => l.visible && !l.locked);
     } else {
-      const selectedUnlocked = doc.layers.filter(
-        (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
-      );
+      const selectedUnlocked = isVideo
+        ? (evalFrame?.videoClips ?? [])
+            .filter(
+              (ev) =>
+                selectedLayerIds.includes(ev.layer.id) &&
+                !ev.layer.locked &&
+                !ev.track.locked
+            )
+            .map((ev) => ev.layer)
+        : doc.layers.filter(
+            (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
+          );
       if (selectedUnlocked.length > 0) {
         targets = selectedUnlocked;
       }
       if (targets.length === 0) {
         for (const stroke of strokes) {
-          for (let i = 0; i < stroke.length; i += Math.max(1, Math.floor(stroke.length / 16))) {
-            const hit = hitTestLayers(doc, stroke[i]);
+          for (
+            let i = 0;
+            i < stroke.length;
+            i += Math.max(1, Math.floor(stroke.length / 16))
+          ) {
+            const hit =
+              isVideo && evalFrame
+                ? hitTestVideoClips(evalFrame, stroke[i])?.layer ?? null
+                : hitTestLayers(doc, stroke[i]);
             if (hit) {
               targets = [hit];
               break;
@@ -1621,17 +3477,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       }
     }
 
-    let workingLayers = doc.layers.slice();
+    let workingDoc: ProjectDocument = { ...doc, layers: doc.layers.slice() };
     let totalFragmentsCreated = 0;
     const nextSelected: string[] = [];
 
     const trySplitTargets = (candidates: FragmentLayer[]): boolean => {
       let splitAny = false;
       for (const target of candidates) {
-        const idx = workingLayers.findIndex((l) => l.id === target.id);
+        const idx = workingDoc.layers.findIndex((l) => l.id === target.id);
         if (idx === -1) continue;
+
+        const ev = evalByLayerId.get(target.id);
+        const ripInputLayer: FragmentLayer =
+          isVideo && ev ? { ...target, transform: ev.transform } : target;
+
         const res = performRipSplit({
-          layer: target,
+          layer: ripInputLayer,
           canvasTearLines: strokes,
           nudgeDistanceCanvas: nudgeDist,
           simplifyEpsilonCanvas: eps,
@@ -1639,12 +3500,67 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         if (res.didSplit) {
           splitAny = true;
           totalFragmentsCreated += res.fragments.length;
-          workingLayers = [
-            ...workingLayers.slice(0, idx),
-            ...res.fragments,
-            ...workingLayers.slice(idx + 1),
-          ];
-          nextSelected.push(...res.fragments.map((f) => f.id));
+          const tl = workingDoc.timeline;
+          const videoNudges: Record<string, Point2D> = {};
+
+          const finalFragments = res.fragments.map((frag) => {
+            if (isVideo && ev && tl) {
+              const exactVideoPos = sourceToCanvas(
+                [frag.transform.anchorX, frag.transform.anchorY],
+                ev.transform
+              );
+              videoNudges[frag.id] = [
+                frag.transform.x - exactVideoPos[0],
+                frag.transform.y - exactVideoPos[1],
+              ];
+
+              if (ev.clip.syncTransformWithPhoto) {
+                return {
+                  ...frag,
+                  transform: videoTransformToPhotoTransform(
+                    frag.transform,
+                    doc.canvas.width,
+                    doc.canvas.height,
+                    tl.width,
+                    tl.height
+                  ),
+                };
+              }
+
+              // Detached clip: preserve parent Photo Studio layout untouched via exact anchor re-centering
+              const exactPhotoPos = sourceToCanvas(
+                [frag.transform.anchorX, frag.transform.anchorY],
+                target.transform
+              );
+              return {
+                ...frag,
+                transform: {
+                  ...target.transform,
+                  anchorX: frag.transform.anchorX,
+                  anchorY: frag.transform.anchorY,
+                  x: exactPhotoPos[0],
+                  y: exactPhotoPos[1],
+                },
+              };
+            }
+            return frag;
+          });
+
+          workingDoc = {
+            ...workingDoc,
+            layers: [
+              ...workingDoc.layers.slice(0, idx),
+              ...finalFragments,
+              ...workingDoc.layers.slice(idx + 1),
+            ],
+          };
+          workingDoc = reconcileClipsAfterLayerSplit(
+            workingDoc,
+            target,
+            finalFragments,
+            { videoNudgesByLayerId: videoNudges }
+          );
+          nextSelected.push(...finalFragments.map((f) => f.id));
         }
       }
       return splitAny;
@@ -1653,10 +3569,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     let didSplit = trySplitTargets(targets);
 
     if (!didSplit && scope !== 'all-hit') {
-      const otherUnlocked = doc.layers
-        .slice()
-        .reverse()
-        .filter((l) => l.visible && !l.locked && !targets.some((t) => t.id === l.id));
+      const otherUnlocked = isVideo
+        ? (evalFrame?.videoClips ?? [])
+            .slice()
+            .reverse()
+            .filter(
+              (ev) =>
+                !ev.layer.locked &&
+                !ev.track.locked &&
+                !targets.some((t) => t.id === ev.layer.id)
+            )
+            .map((ev) => ev.layer)
+        : doc.layers
+            .slice()
+            .reverse()
+            .filter((l) => l.visible && !l.locked && !targets.some((t) => t.id === l.id));
       for (const candidate of otherUnlocked) {
         if (trySplitTargets([candidate])) {
           didSplit = true;
@@ -1667,7 +3594,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
     if (!didSplit) {
       get().pushToast(
-        'Draw the rip line all the way across a photo piece from edge to edge',
+        'Draw the rip line all the way across a piece from edge to edge',
         'info'
       );
       return;
@@ -1677,10 +3604,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       createDocumentPatchCommand({
         label: `Rip Into ${totalFragmentsCreated} Fragments`,
         beforeDoc: doc,
-        afterDoc: { ...doc, layers: workingLayers },
+        afterDoc: workingDoc,
       })
     );
-    set({ selectedLayerIds: nextSelected, activeMaskTarget: { kind: 'global' } });
+    get().selectLayers(nextSelected);
     get().pushToast(`Ripped into ${totalFragmentsCreated} movable fragments`, 'success');
   },
 
@@ -1708,5 +3635,724 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       maxDimension,
       allowTransparency,
     });
+  },
+
+  // === Video Motion Studio Actions ===
+
+  setWorkspaceMode(mode) {
+    const prev = get().workspaceMode;
+    if (prev === mode) return;
+    if (mode === 'photo') {
+      get().pause();
+    }
+    const syncedDoc = syncTimelineWithLayers(get().document);
+    set((s) => ({
+      document: syncedDoc,
+      workspaceMode: mode,
+      inspectorTab:
+        mode === 'video'
+          ? 'motion'
+          : s.inspectorTab === 'motion'
+            ? 'craft'
+            : s.inspectorTab,
+    }));
+    // Defer fit until layout updates (timeline dock height mounts/unmounts)
+    setTimeout(() => get().fitCanvasToViewport(), 40);
+  },
+
+  setPlayheadTick(tick, snapToFrames = false) {
+    const tl = get().document.timeline;
+    const duration = tl?.durationTicks ?? 6000;
+    const fps = tl?.fps ?? 30;
+    const raw = Math.max(0, Math.min(duration, Math.round(tick)));
+    const nextTick = snapToFrames ? snapTickToFrame(raw, fps) : raw;
+    const wasPlaying = get().isPlaying;
+    set({ playheadTick: nextTick });
+    if (wasPlaying) {
+      playbackOriginMs = performance.now();
+      playbackOriginTick = nextTick;
+      get().audioScheduler.start(get().document, get().assets, nextTick);
+    }
+  },
+
+  stepFrames(deltaFrames) {
+    get().pause();
+    const tl = get().document.timeline;
+    const fps = tl?.fps ?? 30;
+    const duration = tl?.durationTicks ?? 6000;
+    const step = ticksPerFrame(fps);
+    const next = Math.max(0, Math.min(duration, get().playheadTick + deltaFrames * step));
+    set({ playheadTick: snapTickToFrame(next, fps) });
+  },
+
+  play() {
+    const state = get();
+    if (state.isPlaying) return;
+    const tl = state.document.timeline ?? createDefaultTimelineDocument(state.document.layers, state.document.assets);
+    let startTick = state.playheadTick;
+    if (startTick >= tl.durationTicks - ticksPerFrame(tl.fps)) {
+      startTick = 0;
+    }
+
+    state.fragmentCache.setPlaybackPinned(true);
+    state.videoEdgeCache.setPlaybackPinned(true);
+    state.audioScheduler.start(state.document, state.assets, startTick);
+
+    set({ isPlaying: true, playheadTick: startTick });
+    playbackOriginMs = performance.now();
+    playbackOriginTick = startTick;
+
+    const tickLoop = () => {
+      const s = get();
+      if (!s.isPlaying) {
+        stopPlaybackRaf();
+        return;
+      }
+      const now = performance.now();
+      const elapsedMs = Math.max(0, now - playbackOriginMs);
+      const curTl = s.document.timeline;
+      const duration = curTl?.durationTicks ?? 6000;
+      const exactTick = playbackOriginTick + (elapsedMs * TICKS_PER_SECOND) / 1000;
+
+      if (exactTick >= duration) {
+        if (s.isLooping) {
+          playbackOriginMs = now;
+          playbackOriginTick = 0;
+          s.audioScheduler.start(s.document, s.assets, 0);
+          set({ playheadTick: 0 });
+          playbackRafId = requestAnimationFrame(tickLoop);
+          return;
+        } else {
+          set({ playheadTick: duration });
+          get().pause();
+          return;
+        }
+      }
+
+      const nextTick = Math.min(duration, Math.round(exactTick));
+      if (nextTick !== s.playheadTick) {
+        set({ playheadTick: nextTick });
+      }
+      playbackRafId = requestAnimationFrame(tickLoop);
+    };
+
+    playbackRafId = requestAnimationFrame(tickLoop);
+  },
+
+  pause() {
+    stopPlaybackRaf();
+    const state = get();
+    state.fragmentCache.setPlaybackPinned(false);
+    state.videoEdgeCache.setPlaybackPinned(false);
+    state.audioScheduler.stop();
+    state.videoPool.pauseAll();
+    if (state.isPlaying) {
+      set({ isPlaying: false });
+    }
+  },
+
+  togglePlay() {
+    if (get().isPlaying) get().pause();
+    else get().play();
+  },
+
+  toggleLoop() {
+    set((s) => ({ isLooping: !s.isLooping }));
+  },
+
+  toggleSnap() {
+    set((s) => ({ snapEnabled: !s.snapEnabled }));
+  },
+
+  setTimelineZoom(pxPerSec) {
+    set({ timelineZoomPxPerSec: Math.max(24, Math.min(480, pxPerSec)) });
+  },
+
+  setTimelineScroll(sec) {
+    set({ timelineScrollSec: Math.max(0, sec) });
+  },
+
+  selectClips(clipIds) {
+    const tl = get().document.timeline;
+    const vClips = tl?.videoClips.filter((c) => clipIds.includes(c.id)) ?? [];
+    const layerIds = vClips.map((c) => c.layerId);
+    set((s) => ({
+      selectedClipIds: clipIds,
+      selectedLayerIds: layerIds,
+      selectedKeyframe:
+        s.selectedKeyframe && clipIds.includes(s.selectedKeyframe.clipId)
+          ? s.selectedKeyframe
+          : null,
+    }));
+  },
+
+  setSelectedKeyframe(ref) {
+    set({ selectedKeyframe: ref });
+  },
+
+  toggleTrackExpanded(trackId) {
+    set((s) => ({
+      expandedTrackIds: s.expandedTrackIds.includes(trackId)
+        ? s.expandedTrackIds.filter((id) => id !== trackId)
+        : [...s.expandedTrackIds, trackId],
+    }));
+  },
+
+  async importMediaFiles(files, names) {
+    if (files.length === 0) return;
+
+    const imageFiles: Blob[] = [];
+    const imageNames: string[] = [];
+    const videoFiles: Array<{ blob: Blob; name: string }> = [];
+    const audioFiles: Array<{ blob: Blob; name: string }> = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const name = names?.[i] ?? (f instanceof File ? f.name : `Media ${i + 1}`);
+      const mime = (f.type || '').toLowerCase();
+      const ext = name.toLowerCase().split('.').pop() ?? '';
+
+      if (mime.startsWith('video/') || ['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
+        videoFiles.push({ blob: f, name });
+      } else if (
+        mime.startsWith('audio/') ||
+        ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'].includes(ext)
+      ) {
+        audioFiles.push({ blob: f, name });
+      } else {
+        imageFiles.push(f);
+        imageNames.push(name);
+      }
+    }
+
+    if (imageFiles.length > 0) {
+      await get().importPhotoFiles(imageFiles, imageNames);
+    }
+
+    if (videoFiles.length === 0 && audioFiles.length === 0) return;
+
+    set({ isBusy: true });
+    try {
+      const nextAssetsMap = new Map(get().assets);
+      const beforeDoc = syncTimelineWithLayers(get().document);
+      const tl = beforeDoc.timeline!;
+      const nextAssetsMeta: Record<string, MediaAssetMeta> = { ...beforeDoc.assets };
+      const nextLayers = beforeDoc.layers.slice();
+      const nextTracks = tl.tracks.slice();
+      const nextVideoClips = tl.videoClips.slice();
+      const nextAudioClips = tl.audioClips.slice();
+      let durationTicks = tl.durationTicks;
+      const insertedClipIds: string[] = [];
+      const insertedLayerIds: string[] = [];
+      const insertAt = get().workspaceMode === 'video' ? get().playheadTick : 0;
+
+      const allocTrack = (kind: 'video' | 'audio'): string => {
+        const ofKind = nextTracks.filter((t) => t.kind === kind);
+        // Reuse first track that has no clip overlapping [insertAt, insertAt + 60]
+        const free = ofKind.find((tr) => {
+          const list = kind === 'video' ? nextVideoClips : nextAudioClips;
+          return !list.some((c) => c.trackId === tr.id && c.outTick > insertAt);
+        });
+        if (free) return free.id;
+        const num = ofKind.length + 1;
+        const newTrack: TimelineTrack = {
+          id: `track_${kind[0]}${num}_${Math.random().toString(36).slice(2, 5)}`,
+          kind,
+          name: `${kind === 'video' ? 'V' : 'A'}${num}`,
+          muted: false,
+          solo: false,
+          locked: false,
+          visible: true,
+        };
+        if (kind === 'video') {
+          const firstA = nextTracks.findIndex((t) => t.kind === 'audio');
+          if (firstA >= 0) nextTracks.splice(firstA, 0, newTrack);
+          else nextTracks.push(newTrack);
+        } else {
+          nextTracks.push(newTrack);
+        }
+        return newTrack.id;
+      };
+
+      // Import Video Clips (full craft layer + video clip + auto-linked audio clip when hasAudio)
+      for (let i = 0; i < videoFiles.length; i++) {
+        const { blob, name } = videoFiles[i];
+        const prepared = await prepareImportedVideo(blob, name);
+        nextAssetsMap.set(prepared.meta.id, prepared.runtime);
+        nextAssetsMeta[prepared.meta.id] = prepared.meta;
+        try {
+          await persistAssetBlob(prepared.meta.hash, prepared.meta.mimeType, blob);
+        } catch {
+          // Quota warning handled gracefully
+        }
+
+        const layerId = `layer_vid_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 5)}`;
+        const layer = createFullPhotoLayer({
+          id: layerId,
+          name: prepared.meta.name,
+          asset: prepared.meta,
+          canvasWidth: beforeDoc.canvas.width,
+          canvasHeight: beforeDoc.canvas.height,
+          offsetIndex: nextLayers.length,
+        });
+        layer.mediaKind = 'video';
+        nextLayers.push(layer);
+        insertedLayerIds.push(layer.id);
+
+        const clipDur = Math.max(60, prepared.meta.durationTicks ?? 5 * TICKS_PER_SECOND);
+        const vClipId = `vclip_${layerId}`;
+        const vTrackId = allocTrack('video');
+        let linkedAudioId: string | undefined;
+
+        if (prepared.meta.hasAudio && prepared.runtime.audioBuffer) {
+          const aTrackId = allocTrack('audio');
+          linkedAudioId = `aclip_${layerId}`;
+          nextAudioClips.push({
+            id: linkedAudioId,
+            trackId: aTrackId,
+            assetId: prepared.meta.id,
+            name: `${prepared.meta.name} (Audio)`,
+            inTick: insertAt,
+            outTick: insertAt + clipDur,
+            sourceInTick: 0,
+            speed: 1,
+            linkedVideoClipId: vClipId,
+            gain: 1,
+            fadeInTicks: 0,
+            fadeOutTicks: 0,
+            keyframes: {},
+          });
+        }
+
+        nextVideoClips.push({
+          id: vClipId,
+          trackId: vTrackId,
+          layerId: layer.id,
+          inTick: insertAt,
+          outTick: insertAt + clipDur,
+          sourceInTick: 0,
+          speed: 1,
+          linkedAudioClipId: linkedAudioId,
+          syncTransformWithPhoto: true,
+          keyframes: {},
+        });
+
+        insertedClipIds.push(vClipId);
+        if (insertAt + clipDur > durationTicks) {
+          durationTicks = insertAt + clipDur;
+        }
+      }
+
+      // Import Standalone Audio Clips
+      for (let i = 0; i < audioFiles.length; i++) {
+        const { blob, name } = audioFiles[i];
+        const prepared = await prepareImportedAudio(blob, name);
+        nextAssetsMap.set(prepared.meta.id, prepared.runtime);
+        nextAssetsMeta[prepared.meta.id] = prepared.meta;
+        try {
+          await persistAssetBlob(prepared.meta.hash, prepared.meta.mimeType, blob);
+        } catch {
+          // Quota warning handled gracefully
+        }
+
+        const clipDur = Math.max(60, prepared.meta.durationTicks ?? 5 * TICKS_PER_SECOND);
+        const aTrackId = allocTrack('audio');
+        const aClipId = `aclip_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 5)}`;
+        nextAudioClips.push({
+          id: aClipId,
+          trackId: aTrackId,
+          assetId: prepared.meta.id,
+          name: prepared.meta.name,
+          inTick: insertAt,
+          outTick: insertAt + clipDur,
+          sourceInTick: 0,
+          speed: 1,
+          gain: 1,
+          fadeInTicks: 0,
+          fadeOutTicks: 0,
+          keyframes: {},
+        });
+        insertedClipIds.push(aClipId);
+        if (insertAt + clipDur > durationTicks) {
+          durationTicks = insertAt + clipDur;
+        }
+      }
+
+      set({ assets: nextAssetsMap });
+      const afterDoc: ProjectDocument = {
+        ...beforeDoc,
+        schemaVersion: 2,
+        assets: nextAssetsMeta,
+        layers: nextLayers,
+        timeline: {
+          ...tl,
+          durationTicks,
+          tracks: nextTracks,
+          videoClips: nextVideoClips,
+          audioClips: nextAudioClips,
+        },
+      };
+
+      get().dispatchCommand(
+        createDocumentPatchCommand({
+          label: `Import ${videoFiles.length + audioFiles.length} Media Clip(s)`,
+          beforeDoc,
+          afterDoc,
+        })
+      );
+
+      if (insertedClipIds.length > 0) {
+        set((s) => ({
+          selectedClipIds: [insertedClipIds[insertedClipIds.length - 1]],
+          selectedLayerIds:
+            insertedLayerIds.length > 0
+              ? [insertedLayerIds[insertedLayerIds.length - 1]]
+              : s.selectedLayerIds,
+        }));
+      }
+
+      const parts: string[] = [];
+      if (videoFiles.length > 0) parts.push(`${videoFiles.length} video clip(s)`);
+      if (audioFiles.length > 0) parts.push(`${audioFiles.length} audio track(s)`);
+      get().pushToast(`Imported ${parts.join(' & ')}`, 'success');
+      void get().refreshStorageQuota();
+    } catch (err) {
+      get().pushToast(
+        err instanceof Error ? err.message : 'Could not decode imported video/audio file',
+        'warning'
+      );
+    } finally {
+      set({ isBusy: false });
+    }
+  },
+
+  async relinkMediaFiles(files) {
+    if (files.length === 0) return;
+    set({ isBusy: true });
+    try {
+      const doc = get().document;
+      const missingIds = get().missingMediaAssetIds;
+      const nextAssets = new Map(get().assets);
+      const remainingMissing = new Set(missingIds);
+      let relinkedCount = 0;
+
+      for (const file of files) {
+        const hash = await computeBlobHash(file);
+        const cleanBase = file.name.replace(/\.[^.]+$/, '').toLowerCase();
+
+        // Match by exact content hash first, then by filename
+        const matchedId = Array.from(remainingMissing).find((id) => {
+          const m = doc.assets[id];
+          if (!m) return false;
+          return m.hash === hash || m.name.toLowerCase() === cleanBase;
+        });
+
+        if (!matchedId) continue;
+        const meta = doc.assets[matchedId];
+        registerRelinkedBlob(matchedId, file);
+        const runtime = await hydrateRuntimeAssetFromBlob(meta, file);
+        nextAssets.set(matchedId, runtime);
+        try {
+          await persistAssetBlob(meta.hash, meta.mimeType, file);
+        } catch {
+          // Keep in session relink registry even if quota is full
+        }
+        remainingMissing.delete(matchedId);
+        relinkedCount++;
+      }
+
+      set({
+        assets: nextAssets,
+        missingMediaAssetIds: Array.from(remainingMissing),
+      });
+
+      if (relinkedCount > 0) {
+        get().pushToast(`Relinked ${relinkedCount} external media file(s)`, 'success');
+      } else {
+        get().pushToast(
+          'Selected file(s) did not match missing media filenames or hashes',
+          'warning'
+        );
+      }
+      void get().refreshStorageQuota();
+    } finally {
+      set({ isBusy: false });
+    }
+  },
+
+  async refreshStorageQuota() {
+    try {
+      const info = await getStorageQuotaEstimate();
+      set({ storageQuota: info });
+    } catch {
+      // Ignore quota check failure
+    }
+  },
+
+  async cleanUnusedStorageMedia() {
+    try {
+      const doc = get().document;
+      const referencedHashes = new Set<string>();
+      for (const meta of Object.values(doc.assets)) {
+        if (meta.hash) referencedHashes.add(meta.hash);
+      }
+      const res = await cleanUnusedMedia(referencedHashes);
+      await get().refreshStorageQuota();
+      if (res.deletedCount > 0) {
+        const mb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+        get().pushToast(
+          `Cleaned ${res.deletedCount} unused media file(s), freed ${mb} MB`,
+          'success'
+        );
+      } else {
+        get().pushToast('Local media storage is already clean', 'info');
+      }
+    } catch {
+      get().pushToast('Could not clean local media cache', 'warning');
+    }
+  },
+
+  updateSequenceSettings(patch, coalesceKey) {
+    get().dispatchCommand(
+      createUpdateSequenceSettingsCommand(
+        get().document,
+        patch,
+        'Update Sequence Settings',
+        coalesceKey
+      )
+    );
+    if (patch.width !== undefined || patch.height !== undefined) {
+      get().fitCanvasToViewport();
+    }
+  },
+
+  addTimelineTrack(kind) {
+    get().dispatchCommand(createAddTrackCommand(get().document, kind));
+  },
+
+  removeTimelineTrack(trackId) {
+    get().dispatchCommand(createRemoveTrackCommand(get().document, trackId));
+  },
+
+  updateTimelineTrack(trackId, patch) {
+    get().dispatchCommand(createUpdateTrackCommand(get().document, trackId, patch));
+    if (get().isPlaying) {
+      const curTick = get().playheadTick;
+      playbackOriginMs = performance.now();
+      playbackOriginTick = curTick;
+      get().audioScheduler.start(get().document, get().assets, curTick);
+    }
+  },
+
+  moveTimelineClip(clipKind, clipId, newInTick, newTrackId, coalesceKey) {
+    get().dispatchCommand(
+      createMoveClipCommand(get().document, clipKind, clipId, newInTick, newTrackId, coalesceKey)
+    );
+  },
+
+  trimTimelineClip(clipKind, clipId, edge, targetTick, coalesceKey) {
+    get().dispatchCommand(
+      createTrimClipCommand(get().document, clipKind, clipId, edge, targetTick, coalesceKey)
+    );
+  },
+
+  slipTimelineClip(clipKind, clipId, deltaSourceTicks, coalesceKey) {
+    get().dispatchCommand(
+      createSlipClipCommand(get().document, clipKind, clipId, deltaSourceTicks, coalesceKey)
+    );
+  },
+
+  razorSplitAtPlayhead() {
+    const { document: doc, playheadTick, selectedClipIds } = get();
+    const res = createRazorSplitCommand(
+      doc,
+      playheadTick,
+      selectedClipIds.length > 0 ? selectedClipIds : undefined
+    );
+    if (!res.didSplit) {
+      get().pushToast('Move the playhead inside an unlocked clip to Razor Split', 'info');
+      return;
+    }
+    get().dispatchCommand(res.command);
+    if (res.createdClipIds.length > 0) {
+      get().selectClips([res.createdClipIds[0]]);
+    }
+    get().pushToast('Split clip at playhead', 'success');
+  },
+
+  rippleDeleteSelectedClip() {
+    const { document: doc, selectedClipIds } = get();
+    if (selectedClipIds.length === 0) {
+      get().pushToast('Select a timeline clip to Ripple Delete', 'info');
+      return;
+    }
+    get().dispatchCommand(createRippleDeleteClipCommand(doc, selectedClipIds[0]));
+    set({ selectedClipIds: [], selectedKeyframe: null });
+    get().pushToast('Ripple deleted clip', 'info');
+  },
+
+  unlinkSelectedClip() {
+    const { document: doc, selectedClipIds } = get();
+    if (selectedClipIds.length === 0) return;
+    get().dispatchCommand(createUnlinkClipCommand(doc, selectedClipIds[0]));
+    get().pushToast('Unlinked audio and video clips', 'info');
+  },
+
+  updateVideoClip(clipId, updater, label, coalesceKey) {
+    get().dispatchCommand(
+      createUpdateVideoClipCommand(get().document, clipId, updater, label, coalesceKey)
+    );
+  },
+
+  updateAudioClip(clipId, updater, label, coalesceKey) {
+    get().dispatchCommand(
+      createUpdateAudioClipCommand(get().document, clipId, updater, label, coalesceKey)
+    );
+  },
+
+  setVideoClipTransition(clipId, edge, transition) {
+    get().dispatchCommand(
+      createSetVideoClipTransitionCommand(get().document, clipId, edge, transition)
+    );
+  },
+
+  setVideoChannelValue(params) {
+    get().dispatchCommand(
+      createSetVideoChannelValueCommand(get().document, {
+        ...params,
+        tick: params.tick ?? get().playheadTick,
+      })
+    );
+  },
+
+  toggleChannelStopwatch(clipId, channel, tick) {
+    get().dispatchCommand(
+      createToggleChannelStopwatchCommand(
+        get().document,
+        clipId,
+        channel,
+        tick ?? get().playheadTick
+      )
+    );
+  },
+
+  editKeyframe(params) {
+    get().dispatchCommand(createEditKeyframeCommand(get().document, params));
+  },
+
+  setAdjustmentMaskChannelValue(params) {
+    get().dispatchCommand(
+      createSetAdjustmentMaskChannelCommand(get().document, {
+        ...params,
+        tick: params.tick ?? get().playheadTick,
+      })
+    );
+  },
+
+  toggleAdjustmentMaskStopwatch(clipId, adjustmentMaskId, channel, tick) {
+    get().dispatchCommand(
+      createToggleAdjustmentMaskStopwatchCommand(
+        get().document,
+        clipId,
+        adjustmentMaskId,
+        channel,
+        tick ?? get().playheadTick
+      )
+    );
+  },
+
+  setAudioVolumeKeyframe(clipId, tick, value, coalesceKey) {
+    get().dispatchCommand(
+      createSetAudioVolumeKeyframeCommand(get().document, clipId, tick, value, coalesceKey)
+    );
+  },
+
+  updateVideoTransformInteractive(layerId, updater, coalesceKey) {
+    const { document: doc, playheadTick } = get();
+    const tl = doc.timeline;
+    if (!tl) return;
+    const clip =
+      tl.videoClips.find(
+        (c) => c.layerId === layerId && playheadTick >= c.inTick && playheadTick < c.outTick
+      ) ?? tl.videoClips.find((c) => c.layerId === layerId);
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!clip || !layer) return;
+
+    const evaluatedFrame = evaluateVideoFrameAtTick(doc, playheadTick);
+    const ev = evaluatedFrame.videoClips.find((v) => v.clip.id === clip.id);
+    const curTransform = ev ? ev.transform : resolveClipBaseVideoTransform(doc, clip, layer);
+    const nextTransform = updater(curTransform);
+
+    const nextKf = { ...clip.keyframes };
+    const nextBase: Transform2D = {
+      ...resolveClipBaseVideoTransform(doc, clip, layer),
+    };
+
+    const syncField = (field: 'x' | 'y' | 'scaleX' | 'scaleY' | 'rotation') => {
+      const val = nextTransform[field];
+      if (Math.abs(val - curTransform[field]) < 1e-6) return;
+      if (nextKf[field] && nextKf[field]!.length > 0) {
+        nextKf[field] = upsertKeyframe(nextKf[field], {
+          tick: playheadTick,
+          value: val,
+        });
+      } else {
+        nextBase[field] = val;
+      }
+    };
+
+    syncField('x');
+    syncField('y');
+    syncField('scaleX');
+    syncField('scaleY');
+    syncField('rotation');
+
+    get().dispatchCommand(
+      createUpdateVideoClipCommand(
+        doc,
+        clip.id,
+        (c) => ({
+          ...c,
+          syncTransformWithPhoto: false,
+          videoTransform: nextBase,
+          keyframes: nextKf,
+        }),
+        'Transform Video Clip',
+        coalesceKey
+      )
+    );
+  },
+
+  syncClipFromPhoto(clipId) {
+    get().dispatchCommand(createSyncClipFromPhotoCommand(get().document, clipId, true));
+    get().pushToast('Synced clip framing from Photo Studio', 'info');
+  },
+
+  pushClipToPhoto(clipId) {
+    get().dispatchCommand(
+      createPushClipToPhotoCommand(get().document, clipId, get().playheadTick)
+    );
+    get().pushToast('Pushed Video framing back to Photo Studio', 'success');
+  },
+
+  applyMotionPreset(clipId, presetId) {
+    get().dispatchCommand(
+      createApplyMotionPresetCommand(get().document, clipId, presetId)
+    );
+    get().pushToast(`Applied "${presetId}" motion preset`, 'success');
+  },
+
+  addMarkerAtPlayhead(label = 'Marker', color = '#f59e0b') {
+    get().dispatchCommand(
+      createAddMarkerCommand(get().document, {
+        tick: get().playheadTick,
+        label,
+        color,
+      })
+    );
+  },
+
+  removeTimelineMarker(markerId) {
+    get().dispatchCommand(createRemoveMarkerCommand(get().document, markerId));
   },
 }));

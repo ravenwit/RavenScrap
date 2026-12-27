@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeftRight,
+  Check,
   Copy,
   Dices,
   Eraser,
@@ -7,6 +10,8 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   ImagePlus,
+  Link2,
+  MousePointer2,
   Paintbrush,
   Scissors,
   Sliders,
@@ -14,11 +19,16 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { toolRegistry } from '@core/registries/registry';
+import { getToolsInGroup, toolRegistry } from '@core/registries/registry';
+import { evaluateVideoFrameAtTick } from '@core/timeline/evaluator';
 import { renderViewportFrame } from '@engine/renderer/compositor';
 import { WorkspacePointerController } from '@engine/viewport/pointerController';
-import { ToolRail } from '@ui/toolbar/ToolRail';
-import { useEditorStore } from '@ui/store/useEditorStore';
+import { TOOL_ICON_MAP, ToolRail } from '@ui/toolbar/ToolRail';
+import {
+  isCuttingToolId,
+  isMaskingToolId,
+  useEditorStore,
+} from '@ui/store/useEditorStore';
 
 const QUICK_BRUSH_STYLES = [
   { id: 'soft-round', label: 'Soft' },
@@ -28,10 +38,26 @@ const QUICK_BRUSH_STYLES = [
   { id: 'stipple', label: 'Stipple' },
 ] as const;
 
+const QUICK_CUT_MODES = [
+  { id: 'punch-and-split', label: 'Punch', tip: 'Punch Out & Keep Remainder' },
+  { id: 'keep-inside', label: 'Trim', tip: 'Keep Inside Only (Trim)' },
+  { id: 'extract-copy', label: 'Copy', tip: 'Extract Copy (Keep Whole Source)' },
+] as const;
+
+const QUICK_SHAPE_KINDS = [
+  { id: 'ellipse', label: 'Ellipse' },
+  { id: 'circle', label: 'Circle' },
+  { id: 'rectangle', label: 'Rect' },
+  { id: 'heart', label: 'Heart' },
+  { id: 'star', label: 'Star' },
+  { id: 'triangle', label: 'Tri' },
+] as const;
+
 export const CanvasWorkspace: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const filePickerRef = useRef<HTMLInputElement>(null);
+  const relinkInputRef = useRef<HTMLInputElement>(null);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const controller = useMemo(
@@ -44,6 +70,11 @@ export const CanvasWorkspace: React.FC = () => {
   const assets = useEditorStore((s) => s.assets);
   const masks = useEditorStore((s) => s.masks);
   const liveBrushSession = useEditorStore((s) => s.liveBrushSession);
+  const activeGradientSession = useEditorStore((s) => s.activeGradientSession);
+  const activeCutoutStampSession = useEditorStore(
+    (s) => s.activeCutoutStampSession
+  );
+  const wandFeedback = useEditorStore((s) => s.wandFeedback);
   const brushRenderTick = useEditorStore((s) => s.brushRenderTick);
   const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
   const activeMaskTarget = useEditorStore((s) => s.activeMaskTarget);
@@ -58,8 +89,16 @@ export const CanvasWorkspace: React.FC = () => {
   const altPressed = useEditorStore((s) => s.altPressed);
   const viewportSize = useEditorStore((s) => s.viewportSize);
 
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  const playheadTick = useEditorStore((s) => s.playheadTick);
+  const isPlaying = useEditorStore((s) => s.isPlaying);
+  const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
+  const videoRenderTick = useEditorStore((s) => s.videoRenderTick);
+  const missingMediaAssetIds = useEditorStore((s) => s.missingMediaAssetIds);
+
   const setViewportSize = useEditorStore((s) => s.setViewportSize);
-  const importPhotoFiles = useEditorStore((s) => s.importPhotoFiles);
+  const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+  const relinkMediaFiles = useEditorStore((s) => s.relinkMediaFiles);
   const loadSampleStarterPhotos = useEditorStore((s) => s.loadSampleStarterPhotos);
   const executeQueuedMultiRip = useEditorStore((s) => s.executeQueuedMultiRip);
   const clearQueuedMultiRip = useEditorStore((s) => s.clearQueuedMultiRip);
@@ -67,10 +106,20 @@ export const CanvasWorkspace: React.FC = () => {
   const duplicateSelectedLayer = useEditorStore((s) => s.duplicateSelectedLayer);
   const deleteSelectedLayers = useEditorStore((s) => s.deleteSelectedLayers);
   const rerollLayerEdgeSeed = useEditorStore((s) => s.rerollLayerEdgeSeed);
+  const setActiveTool = useEditorStore((s) => s.setActiveTool);
   const setToolParam = useEditorStore((s) => s.setToolParam);
   const toggleMaskOverlay = useEditorStore((s) => s.toggleMaskOverlay);
   const setInspectorTab = useEditorStore((s) => s.setInspectorTab);
   const setTransientGesture = useEditorStore((s) => s.setTransientGesture);
+  const clearActiveGradientSession = useEditorStore((s) => s.clearActiveGradientSession);
+  const clearActiveCutoutStampSession = useEditorStore(
+    (s) => s.clearActiveCutoutStampSession
+  );
+
+  const evaluatedVideoFrame = useMemo(
+    () => (workspaceMode === 'video' ? evaluateVideoFrameAtTick(doc, playheadTick) : null),
+    [workspaceMode, doc, playheadTick]
+  );
 
   useEffect(() => {
     const el = containerRef.current;
@@ -98,7 +147,12 @@ export const CanvasWorkspace: React.FC = () => {
     const onPointerLeave = () => controller.handlePointerLeave();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !(e.target instanceof HTMLInputElement)) {
+      if (
+        e.code === 'Space' &&
+        !(e.target instanceof HTMLInputElement) &&
+        !(e.target instanceof HTMLTextAreaElement) &&
+        useEditorStore.getState().workspaceMode !== 'video'
+      ) {
         controller.setSpacePressed(true);
       }
       if (e.key === 'Alt') {
@@ -152,7 +206,12 @@ export const CanvasWorkspace: React.FC = () => {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const stampSourceLayer = activeCutoutStampSession
+      ? doc.layers.find((l) => l.id === activeCutoutStampSession.sourceLayerId)
+      : undefined;
+
     const raf = requestAnimationFrame(() => {
+      const store = useEditorStore.getState();
       renderViewportFrame({
         ctx,
         cssWidth,
@@ -162,7 +221,7 @@ export const CanvasWorkspace: React.FC = () => {
         camera,
         assets,
         masks,
-        cache: useEditorStore.getState().fragmentCache,
+        cache: store.fragmentCache,
         liveBrushSession,
         showMaskOverlay,
         activeMaskTarget,
@@ -175,6 +234,33 @@ export const CanvasWorkspace: React.FC = () => {
         dragCurrent,
         hoverCanvasPt,
         altPressed,
+        activeGradientGizmo: activeGradientSession
+          ? {
+              layerId: activeGradientSession.layerId,
+              maskId: activeGradientSession.maskId,
+              startCanvas: activeGradientSession.startCanvas,
+              endCanvas: activeGradientSession.endCanvas,
+              midpoint: activeGradientSession.config.midpoint,
+              kind: activeGradientSession.config.kind,
+              reversed: activeGradientSession.config.reversed,
+              activeHandle: activeGradientSession.activeHandle,
+            }
+          : null,
+        activeCutoutStampGizmo:
+          activeCutoutStampSession && stampSourceLayer
+            ? {
+                targetLayerId: activeCutoutStampSession.targetLayerId,
+                sourceLayer: stampSourceLayer,
+                stampTransform: activeCutoutStampSession.stampTransform,
+              }
+            : null,
+        wandFeedback,
+        workspaceMode,
+        evaluatedVideoFrame,
+        videoPool: store.videoPool,
+        videoEdgeCache: store.videoEdgeCache,
+        isPlaying,
+        selectedClipIds,
       });
     });
 
@@ -185,6 +271,9 @@ export const CanvasWorkspace: React.FC = () => {
     assets,
     masks,
     liveBrushSession,
+    activeGradientSession,
+    activeCutoutStampSession,
+    wandFeedback,
     brushRenderTick,
     showMaskOverlay,
     activeMaskTarget,
@@ -198,15 +287,40 @@ export const CanvasWorkspace: React.FC = () => {
     hoverCanvasPt,
     altPressed,
     viewportSize,
+    workspaceMode,
+    evaluatedVideoFrame,
+    isPlaying,
+    selectedClipIds,
+    videoRenderTick,
   ]);
 
   const activeTool = toolRegistry.get(activeToolId);
-  const ripMode = String((toolParamsById['rip-line'] ?? {}).ripMode ?? 'single');
-  const isMultiRipActive = activeToolId === 'rip-line' && ripMode === 'multi';
+  const cutGroupTools = useMemo(() => getToolsInGroup('cut'), []);
+  const maskGroupTools = useMemo(() => getToolsInGroup('mask'), []);
+
+  const isCutGroupActive = isCuttingToolId(activeToolId);
+  const isMaskGroupActive = isMaskingToolId(activeToolId);
   const isBrushActive = activeToolId === 'mask-brush';
+  const isGradientActive = activeToolId === 'mask-gradient';
+  const isObjectMaskActive = activeToolId === 'mask-object';
+
+  const ripParams = toolParamsById['rip-line'] ?? {};
+  const freehandParams = toolParamsById['freehand-cut'] ?? {};
+  const shapeCutParams = toolParamsById['shape-cut'] ?? {};
   const brushParams = toolParamsById['mask-brush'] ?? {};
+  const gradParams = toolParamsById['mask-gradient'] ?? {};
+  const objParams = toolParamsById['mask-object'] ?? {};
+
+  const ripMode = String(ripParams.ripMode ?? 'single');
   const primarySelectedId =
     selectedLayerIds.length === 1 ? selectedLayerIds[0] : null;
+  const showSelectHud =
+    activeToolId === 'select-transform' &&
+    primarySelectedId !== null &&
+    doc.layers.length > 0;
+  const showContextHud = isCutGroupActive || isMaskGroupActive || showSelectHud;
+  const isProjectEmpty =
+    doc.layers.length === 0 && (doc.timeline?.audioClips.length ?? 0) === 0;
 
   return (
     <main
@@ -220,11 +334,17 @@ export const CanvasWorkspace: React.FC = () => {
       onDrop={(e) => {
         e.preventDefault();
         setIsDragOver(false);
-        const files = Array.from(e.dataTransfer.files).filter((f) =>
-          f.type.startsWith('image/')
+        const files = Array.from(e.dataTransfer.files).filter(
+          (f) =>
+            f.type.startsWith('image/') ||
+            f.type.startsWith('video/') ||
+            f.type.startsWith('audio/') ||
+            /\.(png|jpe?g|webp|gif|avif|mp4|m4v|mov|webm|mp3|m4a|wav|ogg|aac|flac)$/i.test(
+              f.name
+            )
         );
         if (files.length > 0) {
-          importPhotoFiles(files);
+          void importMediaFiles(files);
         }
       }}
     >
@@ -234,26 +354,61 @@ export const CanvasWorkspace: React.FC = () => {
         style={{ cursor: activeTool?.cursor ?? 'default' }}
       />
 
-      {isDragOver && (
-        <div className="dropzone-overlay">Drop photos onto the craft table</div>
-      )}
-
-      {doc.layers.length === 0 && (
-        <div className="empty-welcome-card">
-          <h2>Welcome to RavenScrap</h2>
-          <p>
-            Import your own photos (or drop them anywhere on the table), then draw
-            rip lines or freehand cutouts to tear, mask, grade, and layer scraps together.
-          </p>
+      {missingMediaAssetIds.length > 0 && (
+        <div className="relink-media-banner" role="alert">
+          <AlertTriangle size={14} />
+          <span>
+            {missingMediaAssetIds.length} external media file
+            {missingMediaAssetIds.length > 1 ? 's' : ''} offline (Lightweight Relink
+            project)
+          </span>
           <input
-            ref={filePickerRef}
+            ref={relinkInputRef}
             type="file"
-            accept="image/*"
+            accept="video/*,audio/*,image/*"
             multiple
             hidden
             onChange={(e) => {
               const list = e.target.files ? Array.from(e.target.files) : [];
-              if (list.length > 0) importPhotoFiles(list);
+              if (list.length > 0) void relinkMediaFiles(list);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => relinkInputRef.current?.click()}
+          >
+            <Link2 size={12} />
+            <span>Relink Media</span>
+          </button>
+        </div>
+      )}
+
+      {isDragOver && (
+        <div className="dropzone-overlay">
+          {workspaceMode === 'video'
+            ? 'Drop photos, video clips, or audio tracks into the Video Studio'
+            : 'Drop photos or video clips onto the craft table'}
+        </div>
+      )}
+
+      {isProjectEmpty && (
+        <div className="empty-welcome-card">
+          <h2>Welcome to RavenScrap</h2>
+          <p>
+            Import your own photos, video clips, or audio tracks (or drop them anywhere
+            on the table) to tear, mask, grade, layer, and animate scraps together.
+          </p>
+          <input
+            ref={filePickerRef}
+            type="file"
+            accept="image/*,video/*,audio/*"
+            multiple
+            hidden
+            onChange={(e) => {
+              const list = e.target.files ? Array.from(e.target.files) : [];
+              if (list.length > 0) void importMediaFiles(list);
               e.target.value = '';
             }}
           />
@@ -264,7 +419,7 @@ export const CanvasWorkspace: React.FC = () => {
               onClick={() => filePickerRef.current?.click()}
             >
               <ImagePlus size={15} />
-              <span>Import Photos</span>
+              <span>Import Media</span>
             </button>
             <button
               type="button"
@@ -278,150 +433,469 @@ export const CanvasWorkspace: React.FC = () => {
         </div>
       )}
 
-      {/* Contextual Action Pill stacked cleanly above the Figma UI3 Floating Tool Dock */}
+      {/* Unified Contextual HUD stacked directly above the 4-slot Floating Tool Dock */}
       <div className="figma-bottom-hud">
-        {(isMultiRipActive || isBrushActive || primarySelectedId) &&
-          doc.layers.length > 0 && (
-            <div className="floating-context-bar">
-              {isMultiRipActive ? (
-                <>
-                  <span style={{ fontSize: 11.5, color: '#fde68a', padding: '0 4px' }}>
-                    {queuedRipStrokes.length === 0
-                      ? 'Sketch multiple tear lines, then tap Rip'
-                      : `${queuedRipStrokes.length} tear line(s) ready`}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={queuedRipStrokes.length === 0}
-                    onClick={executeQueuedMultiRip}
-                  >
-                    <Scissors size={13} />
-                    <span>Rip All ({queuedRipStrokes.length})</span>
-                  </button>
-                  {queuedRipStrokes.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Clear queued tear lines"
-                      onClick={clearQueuedMultiRip}
-                    >
-                      <X size={13} />
-                    </button>
-                  )}
-                </>
-              ) : isBrushActive ? (
-                <>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${
-                      brushParams.brushMode !== 'erase' ? 'btn-primary' : ''
-                    }`}
-                    title="Paint Mask (+)"
-                    onClick={() => setToolParam('mask-brush', 'brushMode', 'paint')}
-                  >
-                    <Paintbrush size={12} />
-                    <span>+</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${
-                      brushParams.brushMode === 'erase' ? 'btn-primary' : ''
-                    }`}
-                    title="Erase Mask (-)"
-                    onClick={() => setToolParam('mask-brush', 'brushMode', 'erase')}
-                  >
-                    <Eraser size={12} />
-                    <span>-</span>
-                  </button>
+        {showContextHud && (
+          <div
+            className={`floating-context-bar ${
+              isCutGroupActive
+                ? 'hud-cut'
+                : isMaskGroupActive
+                  ? 'hud-mask'
+                  : ''
+            }`}
+          >
+            {isCutGroupActive ? (
+              <>
+                <div
+                  className="hud-subtool-seg seg-cut"
+                  role="group"
+                  aria-label="Cut sub-tools"
+                >
+                  {cutGroupTools.map((sub) => {
+                    const SubIcon =
+                      TOOL_ICON_MAP[sub.iconName] ?? MousePointer2;
+                    const active = sub.id === activeToolId;
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        className={`hud-subtool-pill ${active ? 'active' : ''}`}
+                        title={`${sub.name} (${sub.shortcut})`}
+                        onClick={() => setActiveTool(sub.id)}
+                      >
+                        <SubIcon size={12} strokeWidth={2.2} />
+                        <span>{sub.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
 
-                  {QUICK_BRUSH_STYLES.map((st) => (
+                <span className="hud-sep" />
+
+                {activeToolId === 'rip-line' && (
+                  <>
+                    {(
+                      [
+                        { id: 'single', label: 'Single', tip: 'Instant Single Rip' },
+                        {
+                          id: 'multi',
+                          label: 'Multi',
+                          tip: 'Multi-Rip (queue multiple tear lines, then shatter together)',
+                        },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        title={m.tip}
+                        className={`mini-chip ${ripMode === m.id ? 'active' : ''}`}
+                        onClick={() => setToolParam('rip-line', 'ripMode', m.id)}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+
+                    {ripMode === 'multi' && (
+                      <>
+                        <span className="hud-sep" />
+                        <span
+                          style={{
+                            fontSize: 11,
+                            color: '#fde68a',
+                            padding: '0 3px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {queuedRipStrokes.length === 0
+                            ? 'Sketch lines'
+                            : `${queuedRipStrokes.length} line${
+                                queuedRipStrokes.length > 1 ? 's' : ''
+                              }`}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={queuedRipStrokes.length === 0}
+                          onClick={executeQueuedMultiRip}
+                        >
+                          <Scissors size={12} />
+                          <span>Rip All ({queuedRipStrokes.length})</span>
+                        </button>
+                        {queuedRipStrokes.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="Clear queued tear lines"
+                            onClick={clearQueuedMultiRip}
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+
+                {activeToolId === 'freehand-cut' &&
+                  QUICK_CUT_MODES.map((m) => (
                     <button
-                      key={st.id}
+                      key={m.id}
                       type="button"
+                      title={m.tip}
                       className={`mini-chip ${
-                        (brushParams.brushStyle ?? 'soft-round') === st.id
+                        (freehandParams.cutMode ?? 'punch-and-split') === m.id
                           ? 'active'
                           : ''
                       }`}
-                      onClick={() => setToolParam('mask-brush', 'brushStyle', st.id)}
+                      onClick={() =>
+                        setToolParam('freehand-cut', 'cutMode', m.id)
+                      }
                     >
-                      {st.label}
+                      {m.label}
                     </button>
                   ))}
 
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${showMaskOverlay ? 'btn-ruby-active' : ''}`}
-                    title="Toggle Ruby Red Mask Overlay (O)"
-                    onClick={toggleMaskOverlay}
-                  >
-                    <Eye size={12} />
-                  </button>
+                {activeToolId === 'shape-cut' && (
+                  <>
+                    {QUICK_SHAPE_KINDS.map((sh) => (
+                      <button
+                        key={sh.id}
+                        type="button"
+                        className={`mini-chip ${
+                          (shapeCutParams.shapeKind ?? 'ellipse') === sh.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('shape-cut', 'shapeKind', sh.id)
+                        }
+                      >
+                        {sh.label}
+                      </button>
+                    ))}
 
-                  {activeMaskTarget.kind === 'adjustment-mask' && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Adjust Tone, Curves & Color for this mask"
-                      onClick={() => setInspectorTab('develop')}
-                    >
-                      <Sliders size={12} />
-                      <span>Develop</span>
-                    </button>
-                  )}
-                </>
-              ) : (
-                primarySelectedId && (
+                    <span className="hud-sep" />
+
+                    {QUICK_CUT_MODES.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        title={m.tip}
+                        className={`mini-chip ${
+                          (shapeCutParams.cutMode ?? 'punch-and-split') === m.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('shape-cut', 'cutMode', m.id)
+                        }
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </>
+                )}
+              </>
+            ) : isMaskGroupActive ? (
+              <>
+                <div
+                  className="hud-subtool-seg seg-mask"
+                  role="group"
+                  aria-label="Mask sub-tools"
+                >
+                  {maskGroupTools.map((sub) => {
+                    const SubIcon =
+                      TOOL_ICON_MAP[sub.iconName] ?? MousePointer2;
+                    const active = sub.id === activeToolId;
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        className={`hud-subtool-pill ${active ? 'active' : ''}`}
+                        title={`${sub.name} (${sub.shortcut})`}
+                        onClick={() => setActiveTool(sub.id)}
+                      >
+                        <SubIcon size={12} strokeWidth={2.2} />
+                        <span>{sub.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <span className="hud-sep" />
+
+                {isBrushActive && (
                   <>
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      title="Re-roll organic tear pattern seed"
-                      onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
+                      className={`btn btn-sm ${
+                        brushParams.brushMode !== 'erase' ? 'btn-mask-active' : ''
+                      }`}
+                      title="Paint Mask (+)"
+                      onClick={() =>
+                        setToolParam('mask-brush', 'brushMode', 'paint')
+                      }
                     >
-                      <Dices size={13} />
-                      <span>Re-roll Edge</span>
+                      <Paintbrush size={12} />
+                      <span>+</span>
                     </button>
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      title="Flip Horizontal"
-                      onClick={() => flipSelectedLayers('x')}
+                      className={`btn btn-sm ${
+                        brushParams.brushMode === 'erase' ? 'btn-mask-active' : ''
+                      }`}
+                      title="Erase Mask (-)"
+                      onClick={() =>
+                        setToolParam('mask-brush', 'brushMode', 'erase')
+                      }
                     >
-                      <FlipHorizontal2 size={13} />
+                      <Eraser size={12} />
+                      <span>-</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Flip Vertical"
-                      onClick={() => flipSelectedLayers('y')}
-                    >
-                      <FlipVertical2 size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Duplicate Piece (Cmd/Ctrl+D)"
-                      onClick={duplicateSelectedLayer}
-                    >
-                      <Copy size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger"
-                      title="Delete Piece (Backspace)"
-                      onClick={deleteSelectedLayers}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </>
-                )
-              )}
-            </div>
-          )}
 
-        {/* Figma UI3 Floating Bottom Tool Dock */}
+                    {QUICK_BRUSH_STYLES.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        className={`mini-chip chip-mask ${
+                          (brushParams.brushStyle ?? 'soft-round') === st.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('mask-brush', 'brushStyle', st.id)
+                        }
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </>
+                )}
+
+                {isGradientActive && (
+                  <>
+                    {(
+                      [
+                        { id: 'linear', label: 'Linear' },
+                        { id: 'radial', label: 'Radial' },
+                        { id: 'reflected', label: 'Band' },
+                      ] as const
+                    ).map((k) => (
+                      <button
+                        key={k.id}
+                        type="button"
+                        className={`mini-chip chip-mask ${
+                          (gradParams.gradientKind ?? 'linear') === k.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('mask-gradient', 'gradientKind', k.id)
+                        }
+                      >
+                        {k.label}
+                      </button>
+                    ))}
+
+                    <span className="hud-sep" />
+
+                    {(
+                      [
+                        { id: 'add', label: '+ Reveal' },
+                        { id: 'subtract', label: '− Fade' },
+                        { id: 'replace', label: 'Replace' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`mini-chip chip-mask ${
+                          (gradParams.gradientMode ?? 'add') === m.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('mask-gradient', 'gradientMode', m.id)
+                        }
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${
+                        gradParams.reversed ? 'btn-mask-active' : ''
+                      }`}
+                      title="Reverse Gradient Direction (X)"
+                      onClick={() =>
+                        setToolParam(
+                          'mask-gradient',
+                          'reversed',
+                          !Boolean(gradParams.reversed)
+                        )
+                      }
+                    >
+                      <ArrowLeftRight size={12} />
+                    </button>
+
+                    {activeGradientSession && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-mask-primary"
+                        title="Bake active gradient handles (Enter)"
+                        onClick={clearActiveGradientSession}
+                      >
+                        <Check size={12} />
+                        <span>Done</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {isObjectMaskActive && (
+                  <>
+                    {(
+                      [
+                        { id: 'cutout', label: 'Cutouts' },
+                        { id: 'wand', label: 'Wand' },
+                        { id: 'lasso', label: 'Lasso' },
+                        { id: 'shape', label: 'Shape' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`mini-chip chip-mask ${
+                          (objParams.objectMethod ?? 'cutout') === m.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('mask-object', 'objectMethod', m.id)
+                        }
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+
+                    <span className="hud-sep" />
+
+                    {(
+                      [
+                        { id: 'replace', label: 'Replace' },
+                        { id: 'add', label: '+ Add' },
+                        { id: 'subtract', label: '− Punch' },
+                        { id: 'intersect', label: '∩ Clip' },
+                      ] as const
+                    ).map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`mini-chip chip-mask ${
+                          (objParams.booleanMode ?? 'replace') === b.id
+                            ? 'active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setToolParam('mask-object', 'booleanMode', b.id)
+                        }
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+
+                    {activeCutoutStampSession && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-mask-primary"
+                        title="Bake active cutout stamp handles (Enter)"
+                        onClick={clearActiveCutoutStampSession}
+                      >
+                        <Check size={12} />
+                        <span>Done</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                <span className="hud-sep" />
+
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    showMaskOverlay ? 'btn-ruby-active' : ''
+                  }`}
+                  title="Toggle Ruby Red Mask Overlay (O)"
+                  onClick={toggleMaskOverlay}
+                >
+                  <Eye size={12} />
+                </button>
+
+                {activeMaskTarget.kind === 'adjustment-mask' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Adjust Tone, Curves & Color for this mask"
+                    onClick={() => setInspectorTab('develop')}
+                  >
+                    <Sliders size={12} />
+                    <span>Develop</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              primarySelectedId && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Re-roll organic tear pattern seed"
+                    onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
+                  >
+                    <Dices size={13} />
+                    <span>Re-roll Edge</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Flip Horizontal"
+                    onClick={() => flipSelectedLayers('x')}
+                  >
+                    <FlipHorizontal2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Flip Vertical"
+                    onClick={() => flipSelectedLayers('y')}
+                  >
+                    <FlipVertical2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Duplicate Piece (Cmd/Ctrl+D)"
+                    onClick={duplicateSelectedLayer}
+                  >
+                    <Copy size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    title="Delete Piece (Backspace)"
+                    onClick={deleteSelectedLayers}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </>
+              )
+            )}
+          </div>
+        )}
+
+        {/* Figma UI3 4-Slot Floating Bottom Tool Dock */}
         <ToolRail />
       </div>
     </main>

@@ -1,6 +1,6 @@
 import type { FragmentLayer, Point2D, Transform2D } from '@core/document/types';
 import { buildPresetShapeLoop, type CutoutMode, type PresetShapeKind } from '@core/geometry/cutAndRip';
-import { canvasToSource } from '@core/geometry/polygon';
+import { canvasToSource, distance, pointInPolygon } from '@core/geometry/polygon';
 import {
   stampBrushDabOnMask,
   stampBrushSegmentOnMask,
@@ -8,13 +8,28 @@ import {
   type BrushStyleId,
 } from '@engine/brush/brushEngine';
 import {
+  projectMidpointOnAxis,
+  snapGradientEndpoint,
+  type GradientGizmoHandle,
+} from '@engine/mask/maskGradientEngine';
+import type {
+  MagicWandFloodSession,
+  MaskBooleanMode,
+} from '@engine/mask/maskShapeEngine';
+import { evaluateVideoFrameAtTick } from '@core/timeline/evaluator';
+import {
   hitTestGizmoHandles,
   hitTestLayers,
+  hitTestVideoClips,
   type GizmoHandleType,
   type ViewportCamera,
 } from '@engine/renderer/compositor';
 import type { MaskRuntime } from '@engine/storage/maskStorage';
-import type { EditorStoreState } from '@ui/store/useEditorStore';
+import type {
+  ActiveCutoutStampSession,
+  ActiveGradientSession,
+  EditorStoreState,
+} from '@ui/store/useEditorStore';
 
 type InteractionMode =
   | { kind: 'idle' }
@@ -48,12 +63,35 @@ type InteractionMode =
       startAngle: number;
     }
   | {
+      kind: 'move-stamp';
+      mask: MaskRuntime;
+      stepBeforeCanvas: HTMLCanvasElement;
+      stepBeforeSession: ActiveCutoutStampSession;
+      startCanvas: Point2D;
+      initialTransform: Transform2D;
+    }
+  | {
+      kind: 'stamp-gizmo-handle';
+      mask: MaskRuntime;
+      handle: GizmoHandleType;
+      stepBeforeCanvas: HTMLCanvasElement;
+      stepBeforeSession: ActiveCutoutStampSession;
+      initialTransform: Transform2D;
+      anchorCanvas: Point2D;
+      startCanvas: Point2D;
+      startRadius: number;
+      startAngle: number;
+    }
+  | {
       kind: 'draw-stroke';
-      toolId: 'rip-line' | 'freehand-cut';
+      toolId: 'rip-line' | 'freehand-cut' | 'mask-object-lasso';
       points: Point2D[];
+      altKey: boolean;
     }
   | {
       kind: 'draw-shape';
+      forMask: boolean;
+      altKey: boolean;
       startCanvas: Point2D;
       currentCanvas: Point2D;
     }
@@ -65,6 +103,29 @@ type InteractionMode =
       config: BrushStrokeConfig;
       lastSourcePt: Point2D;
       dabState: { carryDist: number; dabCount: number };
+    }
+  | {
+      kind: 'drag-gradient';
+      mask: MaskRuntime;
+      handle: GradientGizmoHandle | 'new';
+      stepBeforeCanvas: HTMLCanvasElement;
+      stepBeforeSession: ActiveGradientSession | null;
+      initialStartCanvas: Point2D;
+      initialEndCanvas: Point2D;
+      startScreenPt: Point2D;
+      hasMoved: boolean;
+    }
+  | {
+      kind: 'wand-mask';
+      mask: MaskRuntime;
+      beforeCanvas: HTMLCanvasElement;
+      wandSession: MagicWandFloodSession;
+      seedScreen: Point2D;
+      seedCanvas: Point2D;
+      initialTolerance: number;
+      currentTolerance: number;
+      mode: MaskBooleanMode;
+      featherMaskPx: number;
     };
 
 export class WorkspacePointerController {
@@ -147,7 +208,7 @@ export class WorkspacePointerController {
       const mid: Point2D = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
       const dist = Math.max(10, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
 
-      // If a 1-finger brush stroke accidentally fired ms before finger 2 touched, revert mask cleanly!
+      // If a 1-finger mask gesture accidentally fired ms before finger 2 touched, revert mask cleanly!
       if (this.mode.kind === 'paint-mask') {
         const mCtx = this.mode.mask.canvas.getContext('2d');
         if (mCtx) {
@@ -155,6 +216,34 @@ export class WorkspacePointerController {
           mCtx.drawImage(this.mode.beforeCanvas, 0, 0);
           this.mode.mask.version++;
         }
+        state.liveBrushSession?.dispose();
+      } else if (this.mode.kind === 'drag-gradient') {
+        const mCtx = this.mode.mask.canvas.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, this.mode.mask.width, this.mode.mask.height);
+          mCtx.drawImage(this.mode.stepBeforeCanvas, 0, 0);
+          this.mode.mask.version++;
+        }
+        state.clearActiveGradientSession();
+      } else if (
+        this.mode.kind === 'move-stamp' ||
+        this.mode.kind === 'stamp-gizmo-handle'
+      ) {
+        const mCtx = this.mode.mask.canvas.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, this.mode.mask.width, this.mode.mask.height);
+          mCtx.drawImage(this.mode.stepBeforeCanvas, 0, 0);
+          this.mode.mask.version++;
+        }
+        state.liveBrushSession?.dispose();
+      } else if (this.mode.kind === 'wand-mask') {
+        const mCtx = this.mode.mask.canvas.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, this.mode.mask.width, this.mode.mask.height);
+          mCtx.drawImage(this.mode.beforeCanvas, 0, 0);
+          this.mode.mask.version++;
+        }
+        this.mode.wandSession.dispose();
         state.liveBrushSession?.dispose();
       }
 
@@ -186,23 +275,41 @@ export class WorkspacePointerController {
     const isTouch = e.pointerType === 'touch';
     const toolId = state.activeToolId;
 
-    if (toolId === 'mask-brush') {
-      // Target currently selected layer, or auto-select the topmost hit layer under the brush!
+    const isVideoMode = state.workspaceMode === 'video';
+    const evalVideoFrame = isVideoMode
+      ? evaluateVideoFrameAtTick(state.document, state.playheadTick)
+      : null;
+
+    const resolveEffectiveTransform = (layer: FragmentLayer): Transform2D => {
+      if (isVideoMode && evalVideoFrame) {
+        const ev = evalVideoFrame.videoClips.find((v) => v.layer.id === layer.id);
+        if (ev) return ev.transform;
+      }
+      return layer.transform;
+    };
+
+    const resolveTargetMaskLayerId = (): string | null => {
       let targetLayerId =
         state.selectedLayerIds.length > 0
           ? state.selectedLayerIds[state.selectedLayerIds.length - 1]
           : null;
-
       if (!targetLayerId) {
-        const hit = hitTestLayers(state.document, canvasPt, false);
+        const hit =
+          isVideoMode && evalVideoFrame
+            ? hitTestVideoClips(evalVideoFrame, canvasPt, false)?.layer ?? null
+            : hitTestLayers(state.document, canvasPt, false);
         if (hit) {
           state.selectLayers([hit.id]);
           targetLayerId = hit.id;
         }
       }
+      return targetLayerId;
+    };
 
+    if (toolId === 'mask-brush') {
+      const targetLayerId = resolveTargetMaskLayerId();
       if (!targetLayerId) {
-        state.pushToast('Select or brush over an unlocked photo piece', 'info');
+        state.pushToast('Select or brush over an unlocked piece', 'info');
         return;
       }
 
@@ -210,9 +317,14 @@ export class WorkspacePointerController {
       if (!sessionInfo) return;
 
       const { layer, mask, beforeCanvas } = sessionInfo;
+      const effectiveTransform = resolveEffectiveTransform(layer);
+      const effectiveLayer: FragmentLayer = { ...layer, transform: effectiveTransform };
       const brushParams = this.getState().toolParamsById['mask-brush'] ?? {};
       const sizeCanvas = Number(brushParams.size ?? 72);
-      const scaleAvg = Math.max(0.05, (layer.transform.scaleX + layer.transform.scaleY) * 0.5);
+      const scaleAvg = Math.max(
+        0.05,
+        (effectiveTransform.scaleX + effectiveTransform.scaleY) * 0.5
+      );
       const radiusSourcePx = Math.max(1.5, (sizeCanvas * 0.5) / scaleAvg);
 
       const rawMode = String(brushParams.brushMode ?? 'paint') as 'paint' | 'erase';
@@ -230,13 +342,13 @@ export class WorkspacePointerController {
         mode: effectiveMode,
       };
 
-      const sourcePt = canvasToSource(canvasPt, layer.transform);
+      const sourcePt = canvasToSource(canvasPt, effectiveTransform);
       stampBrushDabOnMask(mask, sourcePt, config, 0);
       state.notifyBrushDab();
 
       this.mode = {
         kind: 'paint-mask',
-        layer,
+        layer: effectiveLayer,
         mask,
         beforeCanvas,
         config,
@@ -246,20 +358,243 @@ export class WorkspacePointerController {
       return;
     }
 
+    if (toolId === 'mask-gradient') {
+      const targetLayerId = resolveTargetMaskLayerId();
+      if (!targetLayerId) {
+        state.pushToast('Select or drag across a photo piece to add a gradient mask', 'info');
+        return;
+      }
+
+      const hitRadius = (isTouch ? 24 : 12) / Math.max(0.05, state.camera.zoom);
+      const gradInfo = state.beginOrResumeGradientSession(
+        targetLayerId,
+        canvasPt,
+        hitRadius
+      );
+      if (!gradInfo) return;
+
+      this.mode = {
+        kind: 'drag-gradient',
+        mask: gradInfo.mask,
+        handle: gradInfo.handle,
+        stepBeforeCanvas: gradInfo.stepBeforeCanvas,
+        stepBeforeSession: gradInfo.stepBeforeSession,
+        initialStartCanvas: gradInfo.initialStartCanvas,
+        initialEndCanvas: gradInfo.initialEndCanvas,
+        startScreenPt: screenPt,
+        hasMoved: gradInfo.handle !== 'new',
+      };
+      return;
+    }
+
+    if (toolId === 'mask-object') {
+      const objParams = state.toolParamsById['mask-object'] ?? {};
+      const method = String(objParams.objectMethod ?? 'cutout');
+
+      if (method === 'cutout') {
+        const stampSess = state.activeCutoutStampSession;
+        if (stampSess) {
+          const srcLayer = state.document.layers.find(
+            (l) => l.id === stampSess.sourceLayerId
+          );
+          if (srcLayer) {
+            const proxyLayer: FragmentLayer = {
+              ...srcLayer,
+              visible: true,
+              locked: false,
+              transform: stampSess.stampTransform,
+            };
+            const handle = hitTestGizmoHandles(
+              proxyLayer,
+              canvasPt,
+              state.camera.zoom,
+              isTouch
+            );
+            if (handle) {
+              const dragInfo = state.beginCutoutStampTransformDrag();
+              if (dragInfo) {
+                const anchorCanvas: Point2D = [
+                  dragInfo.initialStampTransform.x,
+                  dragInfo.initialStampTransform.y,
+                ];
+                const dx = canvasPt[0] - anchorCanvas[0];
+                const dy = canvasPt[1] - anchorCanvas[1];
+                this.mode = {
+                  kind: 'stamp-gizmo-handle',
+                  mask: dragInfo.mask,
+                  handle,
+                  stepBeforeCanvas: dragInfo.stepBeforeCanvas,
+                  stepBeforeSession: dragInfo.stepBeforeSession,
+                  initialTransform: { ...dragInfo.initialStampTransform },
+                  anchorCanvas,
+                  startCanvas: canvasPt,
+                  startRadius: Math.max(
+                    8 / state.camera.zoom,
+                    Math.hypot(dx, dy)
+                  ),
+                  startAngle: Math.atan2(dy, dx),
+                };
+                return;
+              }
+            }
+
+            const srcPt = canvasToSource(canvasPt, stampSess.stampTransform);
+            if (pointInPolygon(srcPt, srcLayer.mask)) {
+              const dragInfo = state.beginCutoutStampTransformDrag();
+              if (dragInfo) {
+                this.mode = {
+                  kind: 'move-stamp',
+                  mask: dragInfo.mask,
+                  stepBeforeCanvas: dragInfo.stepBeforeCanvas,
+                  stepBeforeSession: dragInfo.stepBeforeSession,
+                  startCanvas: canvasPt,
+                  initialTransform: { ...dragInfo.initialStampTransform },
+                };
+                return;
+              }
+            }
+          }
+        }
+
+        // Clicked outside active stamp gizmo: allow direct 1-click stamping from any cutout on canvas!
+        const picked =
+          isVideoMode && evalVideoFrame
+            ? hitTestVideoClips(evalVideoFrame, canvasPt, true)?.layer ?? null
+            : hitTestLayers(state.document, canvasPt, true);
+        const targetLayerId =
+          state.selectedLayerIds.length > 0
+            ? state.selectedLayerIds[state.selectedLayerIds.length - 1]
+            : null;
+
+        if (picked && targetLayerId) {
+          const rawBool = String(
+            objParams.booleanMode ?? 'replace'
+          ) as MaskBooleanMode;
+          const effectiveMode: MaskBooleanMode = e.altKey
+            ? rawBool === 'subtract'
+              ? 'add'
+              : 'subtract'
+            : rawBool;
+          state.applyLayerSilhouetteToMask({
+            targetLayerId,
+            sourceLayerId: picked.id,
+            mode: effectiveMode,
+            featherCanvasPx: Number(objParams.feather ?? 1),
+          });
+        } else if (picked && !targetLayerId && !picked.locked) {
+          state.selectLayers([picked.id]);
+          state.pushToast(
+            `Selected "${picked.name}" — now pick a cutout in the Cutouts list (or click one on canvas) to mask it`,
+            'info'
+          );
+        } else if (stampSess) {
+          state.clearActiveCutoutStampSession();
+        }
+        return;
+      }
+
+      if (method === 'lasso') {
+        const pts: Point2D[] = [canvasPt];
+        this.mode = {
+          kind: 'draw-stroke',
+          toolId: 'mask-object-lasso',
+          points: pts,
+          altKey: e.altKey,
+        };
+        state.setTransientGesture({ activeStroke: pts });
+        return;
+      }
+
+      if (method === 'shape') {
+        this.mode = {
+          kind: 'draw-shape',
+          forMask: true,
+          altKey: e.altKey,
+          startCanvas: canvasPt,
+          currentCanvas: canvasPt,
+        };
+        state.setTransientGesture({
+          dragStart: canvasPt,
+          dragCurrent: canvasPt,
+        });
+        return;
+      }
+
+      // Magic Object Wand click / live tolerance scrub
+      let targetLayerId =
+        state.selectedLayerIds.length > 0
+          ? state.selectedLayerIds[state.selectedLayerIds.length - 1]
+          : null;
+      const hitUnderCursor =
+        isVideoMode && evalVideoFrame
+          ? hitTestVideoClips(evalVideoFrame, canvasPt, false)?.layer ?? null
+          : hitTestLayers(state.document, canvasPt, false);
+      const selectedLayer = targetLayerId
+        ? state.document.layers.find((l) => l.id === targetLayerId)
+        : undefined;
+      const insideSelected = Boolean(
+        selectedLayer &&
+          (isVideoMode || selectedLayer.visible) &&
+          !selectedLayer.locked &&
+          pointInPolygon(
+            canvasToSource(canvasPt, resolveEffectiveTransform(selectedLayer)),
+            selectedLayer.mask
+          )
+      );
+
+      if ((!targetLayerId || !insideSelected) && hitUnderCursor) {
+        state.selectLayers([hitUnderCursor.id]);
+        targetLayerId = hitUnderCursor.id;
+      }
+
+      if (!targetLayerId) {
+        state.pushToast('Click on an object inside an unlocked photo piece', 'info');
+        return;
+      }
+
+      const wandInfo = state.beginMagicWandSession(targetLayerId, canvasPt, e.altKey);
+      if (!wandInfo) return;
+
+      this.mode = {
+        kind: 'wand-mask',
+        mask: wandInfo.mask,
+        beforeCanvas: wandInfo.beforeCanvas,
+        wandSession: wandInfo.wandSession,
+        seedScreen: screenPt,
+        seedCanvas: canvasPt,
+        initialTolerance: wandInfo.initialTolerance,
+        currentTolerance: wandInfo.initialTolerance,
+        mode: wandInfo.mode,
+        featherMaskPx: wandInfo.featherMaskPx,
+      };
+      return;
+    }
+
     if (toolId === 'select-transform') {
       if (state.selectedLayerIds.length === 1) {
         const selected = state.document.layers.find(
           (l) => l.id === state.selectedLayerIds[0]
         );
-        if (selected && selected.visible && !selected.locked) {
+        const evSelected =
+          isVideoMode && evalVideoFrame
+            ? evalVideoFrame.videoClips.find((v) => v.layer.id === selected?.id)
+            : undefined;
+        const canManipulate = isVideoMode
+          ? Boolean(evSelected && !evSelected.layer.locked && !evSelected.track.locked)
+          : Boolean(selected && selected.visible && !selected.locked);
+
+        if (selected && canManipulate) {
+          const activeTransform = evSelected ? evSelected.transform : selected.transform;
           const handle = hitTestGizmoHandles(
             selected,
             canvasPt,
             state.camera.zoom,
-            isTouch
+            isTouch,
+            activeTransform,
+            isVideoMode
           );
           if (handle) {
-            const anchorCanvas: Point2D = [selected.transform.x, selected.transform.y];
+            const anchorCanvas: Point2D = [activeTransform.x, activeTransform.y];
             const dx = canvasPt[0] - anchorCanvas[0];
             const dy = canvasPt[1] - anchorCanvas[1];
             this.mode = {
@@ -267,7 +602,7 @@ export class WorkspacePointerController {
               layerId: selected.id,
               handle,
               sessionKey: `gizmo:${selected.id}:${Date.now()}`,
-              initialTransform: { ...selected.transform },
+              initialTransform: { ...activeTransform },
               anchorCanvas,
               startCanvas: canvasPt,
               startRadius: Math.max(8 / state.camera.zoom, Math.hypot(dx, dy)),
@@ -276,6 +611,25 @@ export class WorkspacePointerController {
             return;
           }
         }
+      }
+
+      if (isVideoMode && evalVideoFrame) {
+        const hitEv = hitTestVideoClips(evalVideoFrame, canvasPt, false);
+        if (hitEv) {
+          state.selectClips([hitEv.clip.id]);
+          this.mode = {
+            kind: 'move-layer',
+            layerId: hitEv.layer.id,
+            sessionKey: `vmove:${hitEv.clip.id}:${Date.now()}`,
+            startCanvas: canvasPt,
+            initialTransform: { ...hitEv.transform },
+          };
+        } else {
+          state.selectLayers([]);
+          state.selectClips([]);
+          this.mode = { kind: 'idle' };
+        }
+        return;
       }
 
       const hit = hitTestLayers(state.document, canvasPt, false);
@@ -301,6 +655,7 @@ export class WorkspacePointerController {
         kind: 'draw-stroke',
         toolId,
         points: pts,
+        altKey: e.altKey,
       };
       state.setTransientGesture({ activeStroke: pts });
       return;
@@ -309,6 +664,8 @@ export class WorkspacePointerController {
     if (toolId === 'shape-cut') {
       this.mode = {
         kind: 'draw-shape',
+        forMask: false,
+        altKey: e.altKey,
         startCanvas: canvasPt,
         currentCanvas: canvasPt,
       };
@@ -324,7 +681,11 @@ export class WorkspacePointerController {
     const state = this.getState();
     const canvasPt = this.screenToCanvas(screenPt);
 
-    if (state.activeToolId === 'mask-brush') {
+    if (
+      state.activeToolId === 'mask-brush' ||
+      state.activeToolId === 'mask-object' ||
+      state.activeToolId === 'mask-gradient'
+    ) {
       state.setTransientGesture({ hoverCanvasPt: canvasPt, altPressed: e.altKey });
     }
 
@@ -377,11 +738,87 @@ export class WorkspacePointerController {
       return;
     }
 
+    if (this.mode.kind === 'drag-gradient') {
+      const { handle, initialStartCanvas, initialEndCanvas, startScreenPt } = this.mode;
+      if (!this.mode.hasMoved && distance(screenPt, startScreenPt) >= 4) {
+        this.mode.hasMoved = true;
+      }
+      if (!this.mode.hasMoved) return;
+
+      if (handle === 'new' || handle === 'end') {
+        const nextEnd = e.shiftKey
+          ? snapGradientEndpoint(initialStartCanvas, canvasPt)
+          : canvasPt;
+        state.updateLiveGradientDrag({
+          startCanvas: initialStartCanvas,
+          endCanvas: nextEnd,
+          activeHandle: 'end',
+        });
+      } else if (handle === 'start') {
+        const nextStart = e.shiftKey
+          ? snapGradientEndpoint(initialEndCanvas, canvasPt)
+          : canvasPt;
+        state.updateLiveGradientDrag({
+          startCanvas: nextStart,
+          endCanvas: initialEndCanvas,
+          activeHandle: 'start',
+        });
+      } else if (handle === 'midpoint') {
+        const nextMid = projectMidpointOnAxis(
+          initialStartCanvas,
+          initialEndCanvas,
+          canvasPt
+        );
+        state.updateLiveGradientDrag({
+          startCanvas: initialStartCanvas,
+          endCanvas: initialEndCanvas,
+          midpoint: nextMid,
+          activeHandle: 'midpoint',
+        });
+      }
+      return;
+    }
+
+    if (this.mode.kind === 'wand-mask') {
+      const dxScreen = screenPt[0] - this.mode.seedScreen[0];
+      let nextTol = this.mode.initialTolerance;
+      if (dxScreen > 5) {
+        nextTol = Math.min(100, Math.max(2, this.mode.initialTolerance + (dxScreen - 5) * 0.35));
+      } else if (dxScreen < -5) {
+        nextTol = Math.min(100, Math.max(2, this.mode.initialTolerance + (dxScreen + 5) * 0.35));
+      }
+      this.mode.currentTolerance = nextTol;
+
+      state.updateMagicWandDrag({
+        mask: this.mode.mask,
+        beforeCanvas: this.mode.beforeCanvas,
+        wandSession: this.mode.wandSession,
+        seedCanvas: this.mode.seedCanvas,
+        currentCanvas: canvasPt,
+        tolerance: nextTol,
+        mode: this.mode.mode,
+        featherMaskPx: this.mode.featherMaskPx,
+      });
+      return;
+    }
+
+    const applyModeTransform = (
+      layerId: string,
+      updater: (t: Transform2D) => Transform2D,
+      sessionKey: string
+    ) => {
+      if (state.workspaceMode === 'video') {
+        state.updateVideoTransformInteractive(layerId, updater, sessionKey);
+      } else {
+        state.updateLayerTransform(layerId, updater, sessionKey);
+      }
+    };
+
     if (this.mode.kind === 'move-layer') {
       const dx = canvasPt[0] - this.mode.startCanvas[0];
       const dy = canvasPt[1] - this.mode.startCanvas[1];
       const init = this.mode.initialTransform;
-      state.updateLayerTransform(
+      applyModeTransform(
         this.mode.layerId,
         (t) => ({
           ...t,
@@ -414,7 +851,7 @@ export class WorkspacePointerController {
           const snap = Math.PI / 12;
           nextRot = Math.round(nextRot / snap) * snap;
         }
-        state.updateLayerTransform(
+        applyModeTransform(
           layerId,
           (t) => ({ ...t, rotation: nextRot }),
           sessionKey
@@ -432,7 +869,7 @@ export class WorkspacePointerController {
         const ratio = Math.max(0.04, curRadius / startRadius);
         const nextSx = Math.min(16, Math.max(0.03, initialTransform.scaleX * ratio));
         const nextSy = Math.min(16, Math.max(0.03, initialTransform.scaleY * ratio));
-        state.updateLayerTransform(
+        applyModeTransform(
           layerId,
           (t) => ({ ...t, scaleX: nextSx, scaleY: nextSy }),
           sessionKey
@@ -450,7 +887,7 @@ export class WorkspacePointerController {
         const ratioX = startLocalX > 4 ? Math.max(0.05, curLocalX / startLocalX) : 1;
         const ratioY = startLocalY > 4 ? Math.max(0.05, curLocalY / startLocalY) : 1;
 
-        state.updateLayerTransform(
+        applyModeTransform(
           layerId,
           (t) => ({
             ...t,
@@ -459,6 +896,77 @@ export class WorkspacePointerController {
           }),
           sessionKey
         );
+      }
+      return;
+    }
+
+    if (this.mode.kind === 'move-stamp') {
+      const dx = canvasPt[0] - this.mode.startCanvas[0];
+      const dy = canvasPt[1] - this.mode.startCanvas[1];
+      const init = this.mode.initialTransform;
+      state.updateCutoutStampTransformLive((t) => ({
+        ...t,
+        x: init.x + dx,
+        y: init.y + dy,
+      }));
+      return;
+    }
+
+    if (this.mode.kind === 'stamp-gizmo-handle') {
+      const {
+        handle,
+        initialTransform,
+        anchorCanvas,
+        startCanvas,
+        startRadius,
+        startAngle,
+      } = this.mode;
+      const dx = canvasPt[0] - anchorCanvas[0];
+      const dy = canvasPt[1] - anchorCanvas[1];
+
+      if (handle === 'rotate') {
+        const currentAngle = Math.atan2(dy, dx);
+        let nextRot = initialTransform.rotation + (currentAngle - startAngle);
+        if (e.shiftKey) {
+          const snap = Math.PI / 12;
+          nextRot = Math.round(nextRot / snap) * snap;
+        }
+        state.updateCutoutStampTransformLive((t) => ({
+          ...t,
+          rotation: nextRot,
+        }));
+        return;
+      }
+
+      const lockAspect = !e.shiftKey;
+      if (lockAspect) {
+        const curRadius = Math.hypot(dx, dy);
+        const ratio = Math.max(0.04, curRadius / startRadius);
+        const nextSx = Math.min(16, Math.max(0.03, initialTransform.scaleX * ratio));
+        const nextSy = Math.min(16, Math.max(0.03, initialTransform.scaleY * ratio));
+        state.updateCutoutStampTransformLive((t) => ({
+          ...t,
+          scaleX: nextSx,
+          scaleY: nextSy,
+        }));
+      } else {
+        const cos = Math.cos(initialTransform.rotation);
+        const sin = Math.sin(initialTransform.rotation);
+        const sdx = startCanvas[0] - anchorCanvas[0];
+        const sdy = startCanvas[1] - anchorCanvas[1];
+        const startLocalX = Math.abs(sdx * cos + sdy * sin);
+        const startLocalY = Math.abs(-sdx * sin + sdy * cos);
+        const curLocalX = Math.abs(dx * cos + dy * sin);
+        const curLocalY = Math.abs(-dx * sin + dy * cos);
+
+        const ratioX = startLocalX > 4 ? Math.max(0.05, curLocalX / startLocalX) : 1;
+        const ratioY = startLocalY > 4 ? Math.max(0.05, curLocalY / startLocalY) : 1;
+
+        state.updateCutoutStampTransformLive((t) => ({
+          ...t,
+          scaleX: Math.min(16, Math.max(0.03, initialTransform.scaleX * ratioX)),
+          scaleY: Math.min(16, Math.max(0.03, initialTransform.scaleY * ratioY)),
+        }));
       }
       return;
     }
@@ -499,9 +1007,58 @@ export class WorkspacePointerController {
       return;
     }
 
+    if (
+      this.mode.kind === 'move-stamp' ||
+      this.mode.kind === 'stamp-gizmo-handle'
+    ) {
+      const { stepBeforeCanvas, stepBeforeSession } = this.mode;
+      this.mode = { kind: 'idle' };
+      void state.commitCutoutStampTransformDrag(
+        stepBeforeCanvas,
+        stepBeforeSession
+      );
+      return;
+    }
+
+    if (this.mode.kind === 'drag-gradient') {
+      const { mask, handle, stepBeforeCanvas, stepBeforeSession, hasMoved } = this.mode;
+      this.mode = { kind: 'idle' };
+
+      if (handle === 'new' && !hasMoved) {
+        // Click without dragging: restore mask cleanly and dismiss gizmo (or prompt gentle hint)
+        const mCtx = mask.canvas.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, mask.width, mask.height);
+          mCtx.drawImage(stepBeforeCanvas, 0, 0);
+          mask.version++;
+        }
+        state.clearActiveGradientSession();
+        if (!stepBeforeSession) {
+          state.pushToast('Drag across the photo to cast a smooth mask gradient', 'info');
+        }
+        return;
+      }
+
+      void state.commitGradientDrag(stepBeforeCanvas, stepBeforeSession);
+      return;
+    }
+
+    if (this.mode.kind === 'wand-mask') {
+      const { mask, beforeCanvas, wandSession, currentTolerance } = this.mode;
+      this.mode = { kind: 'idle' };
+      void state.commitMagicWandSession(
+        mask,
+        beforeCanvas,
+        wandSession,
+        currentTolerance
+      );
+      return;
+    }
+
     if (this.mode.kind === 'draw-stroke') {
       const pts = this.mode.points;
       const toolId = this.mode.toolId;
+      const altKey = this.mode.altKey || e.altKey;
       this.mode = { kind: 'idle' };
       state.setTransientGesture({ activeStroke: [] });
 
@@ -519,14 +1076,26 @@ export class WorkspacePointerController {
         const cutParams = state.toolParamsById['freehand-cut'] ?? {};
         const cutMode = String(cutParams.cutMode ?? 'punch-and-split') as CutoutMode;
         state.applyClosedLoopCut(pts, cutMode);
+      } else if (pts.length >= 3 && toolId === 'mask-object-lasso') {
+        state.applyCanvasPolygonToMask(pts, altKey);
       }
       return;
     }
 
     if (this.mode.kind === 'draw-shape') {
-      const { startCanvas, currentCanvas } = this.mode;
+      const { startCanvas, currentCanvas, forMask, altKey } = this.mode;
       this.mode = { kind: 'idle' };
       state.setTransientGesture({ dragStart: null, dragCurrent: null });
+
+      if (forMask) {
+        const objParams = state.toolParamsById['mask-object'] ?? {};
+        const kind = String(objParams.shapeKind ?? 'ellipse') as PresetShapeKind;
+        const loop = buildPresetShapeLoop(kind, startCanvas, currentCanvas);
+        if (loop.length >= 3) {
+          state.applyCanvasPolygonToMask(loop, altKey || e.altKey);
+        }
+        return;
+      }
 
       const shapeParams = state.toolParamsById['shape-cut'] ?? {};
       const kind = String(shapeParams.shapeKind ?? 'ellipse') as PresetShapeKind;

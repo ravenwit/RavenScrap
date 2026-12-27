@@ -5,6 +5,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Film,
   ImagePlus,
   Layers,
   Lock,
@@ -13,18 +14,25 @@ import {
 } from 'lucide-react';
 import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
 import { edgeStyleRegistry } from '@core/registries/registry';
+import { isLayerAnimatedInVideo } from '@core/timeline/evaluator';
+import { getLayerCutoutThumbnail } from '@engine/mask/maskShapeEngine';
 import { useEditorStore } from '@ui/store/useEditorStore';
 
 export const LayersPanel: React.FC = () => {
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const layers = useEditorStore((s) => s.document.layers);
+  const doc = useEditorStore((s) => s.document);
+  const layers = doc.layers;
   const assets = useEditorStore((s) => s.assets);
+  const masks = useEditorStore((s) => s.masks);
   const selectedLayerIds = useEditorStore((s) => s.selectedLayerIds);
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  useEditorStore((s) => s.brushRenderTick);
 
   const selectLayers = useEditorStore((s) => s.selectLayers);
   const setInspectorTab = useEditorStore((s) => s.setInspectorTab);
-  const importPhotoFiles = useEditorStore((s) => s.importPhotoFiles);
+  const setWorkspaceMode = useEditorStore((s) => s.setWorkspaceMode);
+  const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
   const toggleLayerVisibility = useEditorStore((s) => s.toggleLayerVisibility);
   const toggleLayerLock = useEditorStore((s) => s.toggleLayerLock);
   const reorderLayer = useEditorStore((s) => s.reorderLayer);
@@ -40,7 +48,7 @@ export const LayersPanel: React.FC = () => {
       <div className="sidebar-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <Layers size={13} />
-          <span>Layers</span>
+          <span>{workspaceMode === 'video' ? 'Craft Layers' : 'Layers'}</span>
           <span className="count-badge">{layers.length}</span>
         </div>
 
@@ -48,19 +56,19 @@ export const LayersPanel: React.FC = () => {
           <input
             ref={fileRef}
             type="file"
-            accept="image/*"
+            accept="image/*,video/*,audio/*"
             multiple
             hidden
             onChange={(e) => {
               const list = e.target.files ? Array.from(e.target.files) : [];
-              if (list.length > 0) importPhotoFiles(list);
+              if (list.length > 0) void importMediaFiles(list);
               e.target.value = '';
             }}
           />
           <button
             type="button"
             className="icon-toggle"
-            title="Import Photo Scraps"
+            title="Import Photo, Video, or Audio Media"
             onClick={() => fileRef.current?.click()}
           >
             <ImagePlus size={13} />
@@ -90,19 +98,26 @@ export const LayersPanel: React.FC = () => {
       <div className="layers-scroll-viewport">
         {displayOrder.length === 0 ? (
           <div className="layers-empty-hint">
-            No photo scraps yet. Click <strong>Add Photos</strong> or drop images onto the canvas.
+            No scraps yet. Click <strong>Add Photos</strong> or drop images/videos onto the canvas.
           </div>
         ) : (
           <div className="layers-block-list">
             {displayOrder.map(({ layer, docIndex }) => {
               const isSelected = selectedLayerIds.includes(layer.id);
               const asset = assets.get(layer.assetId);
+              const thumbSrc = getLayerCutoutThumbnail(layer, asset, masks);
               const edgeName =
                 edgeStyleRegistry.get(layer.edgeStyle.styleId)?.name ??
                 layer.edgeStyle.styleId;
               const maskTotal =
                 (layer.layerMask ? 1 : 0) + (layer.adjustmentMasks?.length ?? 0);
               const hasDevEdits = !isNeutralDevelopSettings(layer.appearance.color);
+              const isVideoLayer = layer.mediaKind === 'video';
+              const isAnimated = isLayerAnimatedInVideo(doc, layer.id);
+              const isVisibleNow =
+                workspaceMode === 'video'
+                  ? layer.visibleInVideo !== false
+                  : layer.visible;
 
               return (
                 <div
@@ -120,10 +135,10 @@ export const LayersPanel: React.FC = () => {
                     }
                   }}
                 >
-                  {asset?.thumbUrl ? (
+                  {thumbSrc ? (
                     <img
                       className="layer-thumb"
-                      src={asset.thumbUrl}
+                      src={thumbSrc}
                       alt={layer.name}
                       draggable={false}
                     />
@@ -134,12 +149,32 @@ export const LayersPanel: React.FC = () => {
                   <div className="layer-meta">
                     <div
                       className="layer-name"
-                      style={{ opacity: layer.visible ? 1 : 0.45 }}
+                      style={{ opacity: isVisibleNow ? 1 : 0.45 }}
                     >
+                      {isVideoLayer && (
+                        <Film
+                          size={10}
+                          style={{ marginRight: 4, verticalAlign: 'middle', color: '#38bdf8' }}
+                        />
+                      )}
                       {layer.name}
                     </div>
                     <div className="layer-sub">
                       <span>{edgeName}</span>
+                      {isAnimated && (
+                        <span
+                          className="layer-tag-pill animated"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectLayers([layer.id]);
+                            setWorkspaceMode('video');
+                            setInspectorTab('motion');
+                          }}
+                          title="Animated in Video Motion Studio — click to open Motion Controls"
+                        >
+                          ◆ Animated
+                        </span>
+                      )}
                       {hasDevEdits && (
                         <span
                           className="layer-tag-pill"
@@ -206,10 +241,18 @@ export const LayersPanel: React.FC = () => {
                     <button
                       type="button"
                       className="icon-toggle"
-                      title={layer.visible ? 'Hide' : 'Show'}
+                      title={
+                        workspaceMode === 'video'
+                          ? isVisibleNow
+                            ? 'Hide in Video Mode'
+                            : 'Show in Video Mode'
+                          : isVisibleNow
+                            ? 'Hide in Photo Mode'
+                            : 'Show in Photo Mode'
+                      }
                       onClick={() => toggleLayerVisibility(layer.id)}
                     >
-                      {layer.visible ? <Eye size={12} /> : <EyeOff size={12} />}
+                      {isVisibleNow ? <Eye size={12} /> : <EyeOff size={12} />}
                     </button>
                   </div>
                 </div>
