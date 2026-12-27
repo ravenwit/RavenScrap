@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { hydrateProjectDocument } from '@core/document/migrations';
 import type { ProjectDocument } from '@core/document/types';
 import type { ExporterPlugin } from '@core/registries/registry';
 
@@ -74,44 +75,94 @@ export const webpExporter: ExporterPlugin = {
 };
 
 function mimeToExt(mime: string): string {
-  if (mime.includes('png')) return 'png';
-  if (mime.includes('webp')) return 'webp';
-  if (mime.includes('gif')) return 'gif';
+  const m = (mime || '').toLowerCase();
+  if (m.includes('png')) return 'png';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  if (m.includes('mp4') || m.includes('m4v')) return 'mp4';
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('quicktime') || m.includes('mov')) return 'mov';
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+  if (m.includes('mp4a') || m.includes('m4a') || m.includes('aac')) return 'm4a';
+  if (m.includes('ogg') || m.includes('opus')) return 'ogg';
+  if (m.includes('wav')) return 'wav';
   return 'jpg';
 }
 
+function isMediaBlobStoreOnly(mime: string, kind?: string): boolean {
+  if (kind === 'video' || kind === 'audio') return true;
+  const m = (mime || '').toLowerCase();
+  return m.startsWith('video/') || m.startsWith('audio/');
+}
+
+export type ArchiveBundleMode = 'full' | 'lightweight-relink';
+
 export async function createProjectZipArchive(
   document: ProjectDocument,
-  getAssetBlob: (assetId: string) => Promise<Blob | undefined>
+  getAssetBlob: (assetId: string) => Promise<Blob | undefined>,
+  options?: {
+    bundleMode?: ArchiveBundleMode;
+  }
 ): Promise<Blob> {
+  const bundleMode: ArchiveBundleMode = options?.bundleMode ?? 'full';
   const zip = new JSZip();
   const assetFileMap: Record<string, string> = {};
   const assetsFolder = zip.folder('assets');
 
+  const archivedAssets: ProjectDocument['assets'] = {};
+
   for (const [assetId, meta] of Object.entries(document.assets)) {
+    const isHeavyMedia = isMediaBlobStoreOnly(meta.mimeType, meta.kind);
+
+    if (bundleMode === 'lightweight-relink' && isHeavyMedia) {
+      archivedAssets[assetId] = {
+        ...meta,
+        storageMode: 'external-relink',
+      };
+      continue;
+    }
+
+    archivedAssets[assetId] = { ...meta };
     const blob = await getAssetBlob(assetId);
     if (!blob || !assetsFolder) continue;
+
     const filename = `${meta.hash || assetId}.${mimeToExt(meta.mimeType)}`;
     assetFileMap[assetId] = `assets/${filename}`;
     const arrayBuf = await blob.arrayBuffer();
-    assetsFolder.file(filename, arrayBuf);
+    assetsFolder.file(filename, arrayBuf, {
+      compression: isHeavyMedia ? 'STORE' : 'DEFLATE',
+      compressionOptions: isHeavyMedia ? undefined : { level: 6 },
+    });
   }
+
+  const archivedDocument: ProjectDocument = {
+    ...document,
+    assets: archivedAssets,
+  };
 
   const manifest = {
     format: 'ravenscrap-archive',
-    archiveVersion: 1,
+    archiveVersion: 2,
+    bundleMode,
     exportedAt: Date.now(),
     assetFiles: assetFileMap,
-    document,
+    document: archivedDocument,
   };
 
-  zip.file('project.json', JSON.stringify(manifest, null, 2));
-  return zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+  zip.file('project.json', JSON.stringify(manifest, null, 2), {
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
+
+  // Top-level STORE ensures per-file STORE entries stay uncompressed without re-deflating large video/audio
+  return zip.generateAsync({ type: 'blob', compression: 'STORE' });
 }
 
 export async function parseProjectZipArchive(zipBlob: Blob | ArrayBuffer): Promise<{
   document: ProjectDocument;
   assetBlobs: Map<string, Blob>;
+  missingAssetIds: string[];
+  bundleMode: ArchiveBundleMode;
 }> {
   const zip = await JSZip.loadAsync(zipBlob);
   const projectFile = zip.file('project.json');
@@ -121,28 +172,40 @@ export async function parseProjectZipArchive(zipBlob: Blob | ArrayBuffer): Promi
 
   const rawJson = await projectFile.async('string');
   const parsed = JSON.parse(rawJson) as {
+    bundleMode?: ArchiveBundleMode;
     document?: ProjectDocument;
     assetFiles?: Record<string, string>;
   };
 
-  if (!parsed.document || parsed.document.schemaVersion !== 1) {
+  if (
+    !parsed.document ||
+    (parsed.document.schemaVersion !== 1 && parsed.document.schemaVersion !== 2)
+  ) {
     throw new Error('Unsupported or corrupted project document schema');
   }
 
+  const hydratedDoc = hydrateProjectDocument(parsed.document);
   const assetBlobs = new Map<string, Blob>();
   const assetFiles = parsed.assetFiles ?? {};
+  const missingAssetIds: string[] = [];
 
-  for (const [assetId, zipPath] of Object.entries(assetFiles)) {
-    const entry = zip.file(zipPath);
-    if (!entry) continue;
+  for (const [assetId, meta] of Object.entries(hydratedDoc.assets)) {
+    const zipPath = assetFiles[assetId];
+    const entry = zipPath ? zip.file(zipPath) : null;
+    if (!entry) {
+      missingAssetIds.push(assetId);
+      continue;
+    }
     const buf = await entry.async('arraybuffer');
-    const mime = parsed.document.assets[assetId]?.mimeType ?? 'image/png';
+    const mime = meta.mimeType ?? 'image/png';
     assetBlobs.set(assetId, new Blob([buf], { type: mime }));
   }
 
   return {
-    document: parsed.document,
+    document: hydratedDoc,
     assetBlobs,
+    missingAssetIds,
+    bundleMode: parsed.bundleMode ?? 'full',
   };
 }
 
