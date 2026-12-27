@@ -4,6 +4,7 @@ import type {
   Point2D,
   PolygonWithHoles,
   ProjectDocument,
+  Transform2D,
 } from '@core/document/types';
 
 export interface ParamFieldOption {
@@ -77,6 +78,30 @@ export interface FilterPresetPlugin {
   name: string;
 }
 
+export interface ActiveGradientGizmoOverlay {
+  layerId: string;
+  maskId: string;
+  startCanvas: Point2D;
+  endCanvas: Point2D;
+  midpoint: number;
+  kind: 'linear' | 'radial' | 'reflected';
+  reversed: boolean;
+  activeHandle?: 'start' | 'end' | 'midpoint' | null;
+}
+
+export interface ActiveCutoutStampGizmoOverlay {
+  targetLayerId: string;
+  sourceLayer: FragmentLayer;
+  stampTransform: Transform2D;
+}
+
+export interface WandLiveFeedbackOverlay {
+  seedCanvas: Point2D;
+  currentCanvas: Point2D;
+  tolerance: number;
+  mode: 'replace' | 'add' | 'subtract' | 'intersect';
+}
+
 export interface ToolOverlayContext {
   ctx: CanvasRenderingContext2D;
   viewportZoom: number;
@@ -88,7 +113,12 @@ export interface ToolOverlayContext {
   hoverCanvasPt: Point2D | null;
   altPressed: boolean;
   selectedLayers: FragmentLayer[];
+  activeGradientGizmo?: ActiveGradientGizmoOverlay | null;
+  activeCutoutStampGizmo?: ActiveCutoutStampGizmoOverlay | null;
+  wandFeedback?: WandLiveFeedbackOverlay | null;
 }
+
+export type ToolGroupId = 'cut' | 'mask';
 
 export interface ToolPlugin {
   id: string;
@@ -98,8 +128,60 @@ export interface ToolPlugin {
   iconName: string;
   shortcut: string;
   cursor: string;
+  group?: ToolGroupId;
+  groupLabel?: string;       // 'Cut' | 'Mask'
+  groupShortcut?: string;    // 'C' | 'M'
+  groupOrder?: number;       // ordering within the group
   paramsSchema: ParamField[];
   renderOverlay?(overlay: ToolOverlayContext): void;
+}
+
+export type ToolDockSlot =
+  | { kind: 'standalone'; tool: ToolPlugin }
+  | {
+      kind: 'group';
+      group: ToolGroupId;
+      groupLabel: string;
+      groupShortcut: string;
+      tools: ToolPlugin[];
+    };
+
+export function getToolsInGroup(
+  group: ToolGroupId,
+  tools: ToolPlugin[] = toolRegistry.list()
+): ToolPlugin[] {
+  return tools
+    .filter((t) => t.group === group)
+    .sort((a, b) => (a.groupOrder ?? 0) - (b.groupOrder ?? 0));
+}
+
+export function buildToolDockSlots(
+  tools: ToolPlugin[] = toolRegistry.list()
+): ToolDockSlot[] {
+  const slots: ToolDockSlot[] = [];
+  const emittedGroups = new Set<ToolGroupId>();
+
+  for (const tool of tools) {
+    if (!tool.group) {
+      slots.push({ kind: 'standalone', tool });
+      continue;
+    }
+    if (emittedGroups.has(tool.group)) continue;
+    emittedGroups.add(tool.group);
+
+    const groupTools = getToolsInGroup(tool.group, tools);
+    const defaultLabel = tool.group === 'cut' ? 'Cut' : 'Mask';
+    const defaultShortcut = tool.group === 'cut' ? 'C' : 'M';
+    slots.push({
+      kind: 'group',
+      group: tool.group,
+      groupLabel: groupTools[0]?.groupLabel ?? defaultLabel,
+      groupShortcut: groupTools[0]?.groupShortcut ?? defaultShortcut,
+      tools: groupTools,
+    });
+  }
+
+  return slots;
 }
 
 export interface ExportContext {
