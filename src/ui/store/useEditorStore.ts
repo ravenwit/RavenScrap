@@ -160,6 +160,18 @@ import {
   type MaskRuntime,
 } from '@engine/storage/maskStorage';
 import { parseProjectZipArchive } from '@plugins/exporters/exporters';
+import {
+  MAX_SEQUENCE_DURATION_SECONDS,
+  MIN_SEQUENCE_DURATION_SECONDS,
+} from '@core/timeline/timebase';
+
+export const MIN_TIMELINE_ZOOM = 0.05; // Fits 4+ hours in an 800px timeline viewport
+export const MAX_TIMELINE_ZOOM = 1200; // Frame-level zoom (20px/f @ 60fps, 40px/f @ 30fps)
+export const DEFAULT_VIDEO_TRACK_HEIGHT = 46;
+export const DEFAULT_AUDIO_TRACK_HEIGHT = 44;
+export const MIN_TRACK_HEIGHT = 28;
+export const MAX_VIDEO_TRACK_HEIGHT = 140;
+export const MAX_AUDIO_TRACK_HEIGHT = 160;
 
 export interface ToastNotice {
   id: string;
@@ -527,6 +539,10 @@ export interface EditorStoreState {
   executeQueuedMultiRip: () => void;
   clearQueuedMultiRip: () => void;
 
+  isShortcutsHelpOpen: boolean;
+  setShortcutsHelpOpen: (open: boolean) => void;
+  toggleShortcutsHelp: () => void;
+
   setExportModalOpen: (open: boolean) => void;
   renderExportCanvas: (
     maxDimension: number,
@@ -541,6 +557,10 @@ export interface EditorStoreState {
   snapEnabled: boolean;
   timelineZoomPxPerSec: number;
   timelineScrollSec: number;
+  timelineViewportWidth: number;
+  timelineVideoTrackHeight: number;
+  timelineAudioTrackHeight: number;
+  timelinePrevZoomState: { zoomPxPerSec: number; scrollSec: number } | null;
   selectedClipIds: string[];
   selectedKeyframe: SelectedKeyframeRef | null;
   expandedTrackIds: string[];
@@ -560,7 +580,17 @@ export interface EditorStoreState {
   togglePlay: () => void;
   toggleLoop: () => void;
   toggleSnap: () => void;
-  setTimelineZoom: (pxPerSec: number) => void;
+  setTimelineViewportWidth: (width: number) => void;
+  setTimelineZoom: (
+    pxPerSec: number,
+    options?: { anchorPx?: number; anchorTick?: number; anchor?: 'playhead' | 'none' }
+  ) => void;
+  setTimelineZoomAndScroll: (pxPerSec: number, scrollSec: number) => void;
+  zoomTimelineByFactor: (factor: number, anchorPx?: number) => void;
+  toggleFitTimelineToSequence: () => void;
+  adjustTimelineTrackHeight: (target: 'all' | 'video' | 'audio', deltaPx: number) => void;
+  resetTimelineTrackHeights: () => void;
+  extendTimelineDuration: (deltaSeconds: number) => void;
   setTimelineScroll: (sec: number) => void;
   selectClips: (clipIds: string[]) => void;
   setSelectedKeyframe: (ref: SelectedKeyframeRef | null) => void;
@@ -670,7 +700,11 @@ export interface EditorStoreState {
     clipId: string,
     tick: number,
     value: number,
-    coalesceKey?: string
+    coalesceKey?: string,
+    options?: {
+      easing?: KeyframeEasing;
+      bezier?: CubicBezierTuple;
+    }
   ) => void;
   updateVideoTransformInteractive: (
     layerId: string,
@@ -972,6 +1006,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   hoverCanvasPt: null,
   altPressed: false,
 
+  isShortcutsHelpOpen: false,
   isExportModalOpen: false,
   isBusy: false,
   autoSaveStatus: 'saved',
@@ -985,6 +1020,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   snapEnabled: true,
   timelineZoomPxPerSec: 96,
   timelineScrollSec: 0,
+  timelineViewportWidth: 800,
+  timelineVideoTrackHeight: DEFAULT_VIDEO_TRACK_HEIGHT,
+  timelineAudioTrackHeight: DEFAULT_AUDIO_TRACK_HEIGHT,
+  timelinePrevZoomState: null,
   selectedClipIds: [],
   selectedKeyframe: null,
   expandedTrackIds: [],
@@ -3764,12 +3803,148 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set((s) => ({ snapEnabled: !s.snapEnabled }));
   },
 
-  setTimelineZoom(pxPerSec) {
-    set({ timelineZoomPxPerSec: Math.max(24, Math.min(480, pxPerSec)) });
+  setShortcutsHelpOpen(open) {
+    set({ isShortcutsHelpOpen: open });
+  },
+
+  toggleShortcutsHelp() {
+    set((s) => ({ isShortcutsHelpOpen: !s.isShortcutsHelpOpen }));
+  },
+
+  setTimelineViewportWidth(width) {
+    if (!Number.isFinite(width) || width < 40) return;
+    if (Math.abs(get().timelineViewportWidth - width) < 0.5) return;
+    set({ timelineViewportWidth: width });
+  },
+
+  setTimelineZoom(pxPerSec, options) {
+    if (!Number.isFinite(pxPerSec) || pxPerSec <= 0) return;
+    const nextZoom = Math.max(MIN_TIMELINE_ZOOM, Math.min(MAX_TIMELINE_ZOOM, pxPerSec));
+    set((s) => {
+      const prevZoom = Math.max(MIN_TIMELINE_ZOOM, s.timelineZoomPxPerSec);
+      const prevScroll = s.timelineScrollSec;
+      const viewportW = Math.max(100, s.timelineViewportWidth);
+      let nextScroll = prevScroll;
+
+      if (options?.anchorPx !== undefined && Number.isFinite(options.anchorPx)) {
+        // Exact cursor-anchored zoom invariance: (tAnchor - nextScroll) * nextZoom === anchorPx
+        const anchorTimeSec = prevScroll + options.anchorPx / prevZoom;
+        nextScroll = Math.max(0, anchorTimeSec - options.anchorPx / nextZoom);
+      } else if (options?.anchor !== 'none') {
+        const anchorTick = options?.anchorTick ?? s.playheadTick;
+        const anchorSec = anchorTick / TICKS_PER_SECOND;
+        const prevAnchorPx = (anchorSec - prevScroll) * prevZoom;
+        if (prevAnchorPx >= 0 && prevAnchorPx <= viewportW) {
+          // Keep visible playhead pinned at its exact screen pixel
+          nextScroll = Math.max(0, anchorSec - prevAnchorPx / nextZoom);
+        } else {
+          // Center offscreen playhead comfortably inside viewport
+          nextScroll = Math.max(0, anchorSec - (viewportW * 0.45) / nextZoom);
+        }
+      }
+
+      return {
+        timelineZoomPxPerSec: nextZoom,
+        timelineScrollSec: nextScroll,
+        timelinePrevZoomState: null,
+      };
+    });
+  },
+
+  setTimelineZoomAndScroll(pxPerSec, scrollSec) {
+    if (!Number.isFinite(pxPerSec) || pxPerSec <= 0) return;
+    const nextZoom = Math.max(MIN_TIMELINE_ZOOM, Math.min(MAX_TIMELINE_ZOOM, pxPerSec));
+    const nextScroll = Math.max(0, Number.isFinite(scrollSec) ? scrollSec : 0);
+    set({
+      timelineZoomPxPerSec: nextZoom,
+      timelineScrollSec: nextScroll,
+      timelinePrevZoomState: null,
+    });
+  },
+
+  zoomTimelineByFactor(factor, anchorPx) {
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    const cur = get().timelineZoomPxPerSec;
+    if (anchorPx !== undefined) {
+      get().setTimelineZoom(cur * factor, { anchorPx });
+    } else {
+      get().setTimelineZoom(cur * factor, { anchorTick: get().playheadTick });
+    }
+  },
+
+  toggleFitTimelineToSequence() {
+    const s = get();
+    const tl = s.document.timeline;
+    const viewportW = Math.max(120, s.timelineViewportWidth);
+    const durationSec = Math.max(1, (tl?.durationTicks ?? 6000) / TICKS_PER_SECOND);
+    const fitZoom = Math.max(
+      MIN_TIMELINE_ZOOM,
+      Math.min(MAX_TIMELINE_ZOOM, (viewportW * 0.94) / durationSec)
+    );
+    const alreadyFitted =
+      Math.abs(s.timelineZoomPxPerSec - fitZoom) / Math.max(0.01, fitZoom) < 0.03 &&
+      s.timelineScrollSec < 0.05;
+
+    if (alreadyFitted && s.timelinePrevZoomState) {
+      set({
+        timelineZoomPxPerSec: s.timelinePrevZoomState.zoomPxPerSec,
+        timelineScrollSec: s.timelinePrevZoomState.scrollSec,
+        timelinePrevZoomState: null,
+      });
+      return;
+    }
+
+    set({
+      timelinePrevZoomState: {
+        zoomPxPerSec: s.timelineZoomPxPerSec,
+        scrollSec: s.timelineScrollSec,
+      },
+      timelineZoomPxPerSec: fitZoom,
+      timelineScrollSec: 0,
+    });
+  },
+
+  adjustTimelineTrackHeight(target, deltaPx) {
+    if (!Number.isFinite(deltaPx) || deltaPx === 0) return;
+    const step = Math.round(deltaPx);
+    set((s) => ({
+      timelineVideoTrackHeight:
+        target === 'all' || target === 'video'
+          ? Math.max(
+              MIN_TRACK_HEIGHT,
+              Math.min(MAX_VIDEO_TRACK_HEIGHT, s.timelineVideoTrackHeight + step)
+            )
+          : s.timelineVideoTrackHeight,
+      timelineAudioTrackHeight:
+        target === 'all' || target === 'audio'
+          ? Math.max(
+              MIN_TRACK_HEIGHT,
+              Math.min(MAX_AUDIO_TRACK_HEIGHT, s.timelineAudioTrackHeight + step)
+            )
+          : s.timelineAudioTrackHeight,
+    }));
+  },
+
+  resetTimelineTrackHeights() {
+    set({
+      timelineVideoTrackHeight: DEFAULT_VIDEO_TRACK_HEIGHT,
+      timelineAudioTrackHeight: DEFAULT_AUDIO_TRACK_HEIGHT,
+    });
+  },
+
+  extendTimelineDuration(deltaSeconds) {
+    const tl = get().document.timeline;
+    if (!tl || !Number.isFinite(deltaSeconds)) return;
+    const curSec = tl.durationTicks / TICKS_PER_SECOND;
+    const nextSec = Math.max(
+      MIN_SEQUENCE_DURATION_SECONDS,
+      Math.min(MAX_SEQUENCE_DURATION_SECONDS, Math.round(curSec + deltaSeconds))
+    );
+    get().updateSequenceSettings({ durationTicks: nextSec * TICKS_PER_SECOND });
   },
 
   setTimelineScroll(sec) {
-    set({ timelineScrollSec: Math.max(0, sec) });
+    set({ timelineScrollSec: Math.max(0, Number.isFinite(sec) ? sec : 0) });
   },
 
   selectClips(clipIds) {
@@ -4261,9 +4436,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     );
   },
 
-  setAudioVolumeKeyframe(clipId, tick, value, coalesceKey) {
+  setAudioVolumeKeyframe(clipId, tick, value, coalesceKey, options) {
     get().dispatchCommand(
-      createSetAudioVolumeKeyframeCommand(get().document, clipId, tick, value, coalesceKey)
+      createSetAudioVolumeKeyframeCommand(get().document, clipId, tick, value, coalesceKey, options)
     );
   },
 

@@ -34,6 +34,7 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg-app);
   color: var(--text-primary);
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -42,6 +43,11 @@ body,
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   -webkit-font-smoothing: antialiased;
+}
+
+button,
+select {
+  touch-action: manipulation;
 }
 
 input,
@@ -93,7 +99,15 @@ textarea {
   border-bottom: 1px solid var(--border-subtle);
   gap: 8px;
   flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
   z-index: 30;
+}
+
+.studio-topbar::-webkit-scrollbar {
+  display: none;
 }
 
 .topbar-group {
@@ -2414,7 +2428,7 @@ select:focus,
   background: #17171c;
   border-top: 1px solid var(--border-strong);
   min-height: 168px;
-  max-height: 55vh;
+  max-height: 65vh;
   z-index: 19;
   user-select: none;
 }
@@ -2528,6 +2542,12 @@ select:focus,
   outline: none;
 }
 
+.transport-dur-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
 .transport-dur-box {
   display: inline-flex;
   align-items: center;
@@ -2541,14 +2561,19 @@ select:focus,
   font-size: 11px;
 }
 
+.transport-dur-box:focus-within {
+  border-color: #38bdf8;
+}
+
 .transport-dur-box input {
-  width: 34px;
+  width: 52px;
   border: none;
   background: transparent;
   color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  text-align: right;
+  text-align: center;
   outline: none;
 }
 
@@ -2578,7 +2603,8 @@ select:focus,
 .timeline-headers-ruler-spacer {
   display: flex;
   align-items: center;
-  padding: 0 10px;
+  justify-content: space-between;
+  padding: 0 8px 0 10px;
   font-size: 10px;
   font-weight: 700;
   text-transform: uppercase;
@@ -2732,9 +2758,19 @@ select:focus,
   flex: 1 1 0%;
   min-width: 0;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
   position: relative;
   overflow: hidden;
   background: #141418;
+}
+
+.timeline-canvas-stage {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
 }
 
 .timeline-canvas-el {
@@ -3051,4 +3087,692 @@ select:focus,
   background: rgba(148, 163, 184, 0.16);
   color: var(--text-muted);
 }
+
+/* Track Height Mini Controls & Footer */
+.track-height-mini-ctrls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.track-height-mini-btn {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.track-height-mini-btn:hover {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+}
+
+.timeline-headers-footer-spacer {
+  height: 14px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 9px;
+  color: var(--text-muted);
+  background: #16161b;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  cursor: pointer;
+}
+
+.timeline-headers-footer-spacer:hover {
+  color: var(--text-primary);
+  background: #1d1d24;
+}
+
+/* Premiere Pro Horizontal Scroll & Zoom Bar */
+.timeline-hscroll-bar {
+  position: relative;
+  height: 14px;
+  flex-shrink: 0;
+  background: #101014;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.timeline-hscroll-seq-end {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: rgba(56, 189, 248, 0.55);
+  pointer-events: none;
+}
+
+.timeline-hscroll-playhead {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 1.5px;
+  background: rgba(239, 68, 68, 0.85);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.timeline-hscroll-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  min-width: 28px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.28);
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  cursor: grab;
+  z-index: 3;
+}
+
+.timeline-hscroll-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.timeline-hscroll-thumb:active {
+  cursor: grabbing;
+}
+
+.timeline-hscroll-handle {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 8px;
+  border-radius: 4px;
+  background: rgba(226, 232, 240, 0.55);
+  cursor: ew-resize;
+}
+
+.timeline-hscroll-handle.left {
+  left: -1px;
+}
+
+.timeline-hscroll-handle.right {
+  right: -1px;
+}
+
+.timeline-hscroll-handle:hover {
+  background: #38bdf8;
+}
+
+/* Audio Keyframe Timestamps, Fade Curves & Segment Editor */
+.audio-playhead-notice {
+  margin-top: 8px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+  font-size: 10.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.audio-gain-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.audio-effective-badge {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.audio-fade-curve-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+.audio-quick-envelope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.audio-kf-empty-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 0;
+  line-height: 1.45;
+}
+
+.audio-kf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 196px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.audio-kf-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  cursor: pointer;
+}
+
+.audio-kf-row:hover {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.audio-kf-row.selected {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.audio-kf-row.at-playhead:not(.selected) {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.audio-kf-time-col,
+.audio-kf-gain-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.audio-kf-tc-input {
+  width: 68px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: var(--bg-input);
+  color: #38bdf8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.audio-kf-tc-input:focus,
+.audio-kf-pct-input:focus {
+  border-color: #38bdf8;
+}
+
+.audio-kf-rel,
+.audio-kf-db {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 9px;
+  color: var(--text-muted);
+  padding-left: 2px;
+}
+
+.audio-kf-pct-input {
+  width: 44px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: var(--bg-input);
+  color: #fde047;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  outline: none;
+}
+
+.audio-kf-curve-tag {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+
+.audio-kf-curve-tag.end {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-muted);
+}
+
+.easing-role-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+}
+
+.easing-segment-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.035);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.easing-segment-dur {
+  color: #fde047;
+  font-weight: 600;
+}
+
+.easing-flat-hint {
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+/* Adobe-Style Keyboard Shortcuts Guide Modal */
+.shortcuts-modal-card {
+  max-width: 680px;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+}
+
+.shortcuts-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.shortcuts-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.shortcuts-modal-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #38bdf8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.shortcuts-modal-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.shortcuts-modal-sub {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.shortcuts-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.shortcuts-filter-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.shortcuts-search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-muted);
+}
+
+.shortcuts-search-box:focus-within {
+  border-color: #38bdf8;
+}
+
+.shortcuts-search-box input {
+  width: 150px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.shortcuts-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 4px;
+}
+
+.shortcuts-section-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #38bdf8;
+  margin-bottom: 6px;
+}
+
+.shortcuts-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 12px;
+}
+
+@media (max-width: 640px) {
+  .shortcuts-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.shortcut-desc {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.shortcut-action {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.shortcut-detail {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.shortcut-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.shortcut-plus {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.shortcut-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #23232c;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-bottom-width: 2px;
+  color: #f4f4f5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.shortcuts-empty {
+  text-align: center;
+  padding: 24px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* =========================================================
+   9. IPAD BROWSER & OFFLINE FULLSCREEN PWA OPTIMIZATIONS
+   ========================================================= */
+
+/* Safe-area & touch-action foundations */
+.sidebar-overlay-backdrop {
+  display: none;
+}
+
+.studio-shell.mode-video .figma-bottom-hud {
+  bottom: 10px;
+}
+
+.sidebar-resize-handle,
+.timeline-resize-handle,
+.timeline-hscroll-bar,
+.timeline-hscroll-thumb,
+.timeline-hscroll-handle {
+  touch-action: none;
+}
+
+.timeline-dock {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.left-sidebar {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.right-sidebar {
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.modal-backdrop {
+  padding: max(16px, env(safe-area-inset-top, 0px))
+    max(16px, env(safe-area-inset-right, 0px))
+    max(16px, env(safe-area-inset-bottom, 0px))
+    max(16px, env(safe-area-inset-left, 0px));
+}
+
+.modal-card {
+  max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.timeline-transport-bar {
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.timeline-transport-bar::-webkit-scrollbar {
+  display: none;
+}
+
+/* iPad Landscape (1024px - 1240px): keep full TopBar unclipped with generous margin */
+@media (max-width: 1240px) {
+  .hide-compact {
+    display: none;
+  }
+
+  .studio-topbar {
+    gap: 6px;
+  }
+
+  .project-title-input {
+    width: 112px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .hide-compact-md {
+    display: none;
+  }
+}
+
+/* iPad Portrait & Split View (<= 960px): mutually exclusive overlay sidebars + tap backdrop */
+@media (max-width: 960px) {
+  .sidebar-overlay-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    background: rgba(8, 8, 12, 0.48);
+    backdrop-filter: blur(2px);
+    z-index: 24;
+  }
+
+  .left-sidebar,
+  .right-sidebar {
+    z-index: 26;
+  }
+
+  .project-title-input {
+    width: 92px;
+  }
+
+  .timeline-headers-col {
+    width: 132px;
+  }
+}
+
+/* iPad Touch / Coarse Pointer Ergonomics for Premiere Timeline & Motion Controls */
+@media (pointer: coarse) {
+  .sidebar-resize-handle {
+    left: -9px;
+    width: 18px;
+  }
+
+  .timeline-resize-handle {
+    top: -8px;
+    height: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .timeline-resize-handle::after {
+    content: '';
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .timeline-transport-bar {
+    height: 42px;
+  }
+
+  .transport-play-btn {
+    width: 34px;
+    height: 32px;
+  }
+
+  .transport-timecode-input,
+  .transport-select,
+  .transport-dur-box {
+    height: 30px;
+  }
+
+  .mini-chip {
+    min-height: 28px;
+    padding: 0 9px;
+  }
+
+  .track-twirl-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .track-ctrl-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .track-height-mini-btn {
+    width: 22px;
+    height: 22px;
+  }
+
+  .timeline-hscroll-bar,
+  .timeline-headers-footer-spacer {
+    height: 24px;
+  }
+
+  .timeline-hscroll-thumb {
+    top: 3px;
+    bottom: 3px;
+    min-width: 44px;
+    border-radius: 7px;
+  }
+
+  .timeline-hscroll-handle {
+    width: 18px;
+    border-radius: 6px;
+  }
+
+  .stopwatch-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .kf-nav-btn,
+  .kf-diamond-btn {
+    width: 26px;
+    height: 26px;
+  }
+}
+
+
 

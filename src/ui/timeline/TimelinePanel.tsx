@@ -1,10 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
   Eye,
   EyeOff,
   Lock,
+  Minus,
+  Plus,
   Trash2,
   Unlock,
   Upload,
@@ -36,27 +38,76 @@ function hasFileTransfer(e: React.DragEvent<HTMLElement>): boolean {
 }
 
 export const TimelinePanel: React.FC = () => {
-  const [heightPx, setHeightPx] = useState(258);
+  const [heightPx, setHeightPx] = useState(() =>
+    typeof window !== 'undefined'
+      ? Math.min(268, Math.max(184, Math.round(window.innerHeight * 0.34)))
+      : 268
+  );
   const [scrollTop, setScrollTop] = useState(0);
   const [isDragOver, setIsDragOver] = useState(false);
   const resizingRef = useRef(false);
   const dragDepthRef = useRef(0);
+  const headersScrollRef = useRef<HTMLDivElement>(null);
 
   const layers = useEditorStore((s) => s.document.layers);
   const tl = useEditorStore((s) => s.document.timeline);
   const expandedTrackIds = useEditorStore((s) => s.expandedTrackIds);
+  const videoTrackHeight = useEditorStore((s) => s.timelineVideoTrackHeight);
+  const audioTrackHeight = useEditorStore((s) => s.timelineAudioTrackHeight);
   const toggleTrackExpanded = useEditorStore((s) => s.toggleTrackExpanded);
   const updateTimelineTrack = useEditorStore((s) => s.updateTimelineTrack);
   const removeTimelineTrack = useEditorStore((s) => s.removeTimelineTrack);
+  const adjustTimelineTrackHeight = useEditorStore((s) => s.adjustTimelineTrackHeight);
+  const resetTimelineTrackHeights = useEditorStore((s) => s.resetTimelineTrackHeights);
   const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
 
   const layout = useMemo(
     () =>
       tl
-        ? buildTimelineRowLayout(tl, expandedTrackIds, layers)
+        ? buildTimelineRowLayout(tl, expandedTrackIds, layers, {
+            video: videoTrackHeight,
+            audio: audioTrackHeight,
+          })
         : { rows: [], totalHeight: 160 },
-    [tl, expandedTrackIds, layers]
+    [tl, expandedTrackIds, layers, videoTrackHeight, audioTrackHeight]
   );
+
+  // Native non-passive wheel listener on track headers: Alt+Wheel zooms track heights, plain Wheel scrolls vertically
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const scrollTopRef = useRef(scrollTop);
+  scrollTopRef.current = scrollTop;
+
+  useEffect(() => {
+    const el = headersScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const rect = el.getBoundingClientRect();
+        const contentY = e.clientY - rect.top + scrollTopRef.current;
+        const hitRow = layoutRef.current.rows.find(
+          (r) => contentY >= r.y && contentY < r.y + r.height
+        );
+        const targetKind: 'all' | 'video' | 'audio' = e.shiftKey
+          ? 'all'
+          : hitRow?.kind === 'track'
+            ? hitRow.track.kind
+            : 'all';
+        useEditorStore
+          .getState()
+          .adjustTimelineTrackHeight(targetKind, e.deltaY < 0 ? 10 : -10);
+        return;
+      }
+      const maxScrollY = Math.max(0, layoutRef.current.totalHeight - el.clientHeight);
+      if (maxScrollY > 0) {
+        e.preventDefault();
+        setScrollTop((prev) => Math.max(0, Math.min(maxScrollY, prev + e.deltaY)));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -66,16 +117,22 @@ export const TimelinePanel: React.FC = () => {
     const onMove = (ev: PointerEvent) => {
       if (!resizingRef.current) return;
       const dy = startY - ev.clientY;
-      setHeightPx(Math.min(480, Math.max(168, startH + dy)));
+      const maxH =
+        typeof window !== 'undefined'
+          ? Math.min(620, Math.round(window.innerHeight * 0.65))
+          : 620;
+      setHeightPx(Math.min(maxH, Math.max(168, startH + dy)));
     };
     const onUp = () => {
       resizingRef.current = false;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
       useEditorStore.getState().fitCanvasToViewport();
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const handleDragEnter = (e: React.DragEvent<HTMLElement>) => {
@@ -142,8 +199,26 @@ export const TimelinePanel: React.FC = () => {
             style={{ height: RULER_HEIGHT }}
           >
             <span>Tracks</span>
+            <div className="track-height-mini-ctrls">
+              <button
+                type="button"
+                className="track-height-mini-btn"
+                title="Shrink Track Heights (Shift+-)"
+                onClick={() => adjustTimelineTrackHeight('all', -14)}
+              >
+                <Minus size={9} />
+              </button>
+              <button
+                type="button"
+                className="track-height-mini-btn"
+                title="Expand Track Heights (Shift+=)"
+                onClick={() => adjustTimelineTrackHeight('all', 14)}
+              >
+                <Plus size={9} />
+              </button>
+            </div>
           </div>
-          <div className="timeline-headers-scroll-clip">
+          <div ref={headersScrollRef} className="timeline-headers-scroll-clip">
             <div
               className="timeline-headers-inner"
               style={{ transform: `translateY(${-scrollTop}px)` }}
@@ -278,6 +353,13 @@ export const TimelinePanel: React.FC = () => {
                 );
               })}
             </div>
+          </div>
+          <div
+            className="timeline-headers-footer-spacer"
+            title="Click to reset track heights (Shift+0) · Alt+Wheel over headers to zoom track height"
+            onClick={resetTimelineTrackHeights}
+          >
+            <span>V:{videoTrackHeight}px · A:{audioTrackHeight}px</span>
           </div>
         </div>
 

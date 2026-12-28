@@ -24,13 +24,14 @@ export default defineConfig(({ mode }) => {
         ],
         manifest: {
           id: base,
-          name: 'RavenScrap — Tactile Torn-Paper Collage',
+          name: 'RavenScrap — Tactile Collage & Video Motion Studio',
           short_name: 'RavenScrap',
           description:
-            'Local-first, offline-ready torn-paper photo collage studio.',
+            'Local-first, offline-ready torn-paper photo collage and Premiere-style multi-track video motion studio.',
           theme_color: '#1e1e23',
           background_color: '#141417',
           display: 'standalone',
+          display_override: ['fullscreen', 'standalone'],
           orientation: 'any',
           start_url: base,
           scope: base,

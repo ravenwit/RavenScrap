@@ -13,7 +13,7 @@ import {
   type VideoClip,
 } from '@core/document/types';
 import { createDefaultTimelineDocument } from '@core/document/migrations';
-import { evaluateChannel } from './keyframes';
+import { evaluateAudioFadeCurve, evaluateChannel } from './keyframes';
 import { clampSpeed, mapTimelineTickToSourceTick } from './timebase';
 
 export interface EvaluatedMaskTransform {
@@ -273,15 +273,15 @@ export function evaluateAudioClipGainAtTick(
   if (clip.fadeInTicks > 0) {
     const dur = Math.min(clipDur, clip.fadeInTicks);
     if (tick < clip.inTick + dur) {
-      const u = Math.max(0, Math.min(1, (tick - clip.inTick) / dur));
-      gain *= u;
+      const progress = Math.max(0, Math.min(1, (tick - clip.inTick) / dur));
+      gain *= evaluateAudioFadeCurve(progress, 'in', clip.fadeInCurve ?? 'linear');
     }
   }
   if (clip.fadeOutTicks > 0) {
     const dur = Math.min(clipDur, clip.fadeOutTicks);
     if (tick > clip.outTick - dur) {
-      const u = Math.max(0, Math.min(1, (clip.outTick - tick) / dur));
-      gain *= u;
+      const progress = Math.max(0, Math.min(1, (tick - (clip.outTick - dur)) / dur));
+      gain *= evaluateAudioFadeCurve(progress, 'out', clip.fadeOutCurve ?? 'linear');
     }
   }
 

@@ -1,4 +1,4 @@
-import type { Keyframe, KeyframeEasing } from '@core/document/types';
+import type { AudioFadeCurve, Keyframe, KeyframeEasing } from '@core/document/types';
 
 export type CubicBezierTuple = [number, number, number, number];
 
@@ -35,6 +35,92 @@ export const EASING_PRESETS: readonly EasingPreset[] = [
   { id: 'hold', label: 'Hold (Step)', easing: 'hold' },
 ];
 
+export interface AudioFadeCurveOption {
+  id: AudioFadeCurve;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const AUDIO_FADE_CURVE_OPTIONS: readonly AudioFadeCurveOption[] = [
+  {
+    id: 'linear',
+    label: 'Linear',
+    shortLabel: 'Linear',
+    description: 'Constant amplitude ramp.',
+  },
+  {
+    id: 'constant-power',
+    label: 'Const Power',
+    shortLabel: 'Power',
+    description: 'Equal-power sin/cos curve (Premiere Constant Power).',
+  },
+  {
+    id: 'exponential',
+    label: 'Exponential (dB)',
+    shortLabel: 'Exp dB',
+    description: 'Constant-dB perceptual loudness fade into/out of silence.',
+  },
+  {
+    id: 's-curve',
+    label: 'S-Curve (Ease In-Out)',
+    shortLabel: 'S-Curve',
+    description: 'Smooth zero-slope start and end transition.',
+  },
+  {
+    id: 'ease-in',
+    label: 'Ease In',
+    shortLabel: 'Ease In',
+    description: 'Slow start that accelerates toward the end of the fade.',
+  },
+  {
+    id: 'ease-out',
+    label: 'Ease Out',
+    shortLabel: 'Ease Out',
+    description: 'Fast initial change that settles gently at the end.',
+  },
+];
+
+/**
+ * Returns audio-safe easing presets with exact direction-aware Bezier fits:
+ * - Const Power matches sin(pi/2 * u) (rising) and cos(pi/2 * u) (falling) within 0.12%.
+ * - Exp Fade matches (e^(4u)-1)/(e^4-1) constant-dB sweep within ~1%.
+ */
+export function getAudioEasingPresets(
+  direction: 'rising' | 'falling' = 'rising'
+): readonly EasingPreset[] {
+  return [
+    { id: 'linear', label: 'Linear', easing: 'linear' },
+    { id: 'ease-in', label: 'Ease In', easing: 'cubic-bezier', bezier: [0.42, 0.0, 1.0, 1.0] },
+    { id: 'ease-out', label: 'Ease Out', easing: 'cubic-bezier', bezier: [0.0, 0.0, 0.58, 1.0] },
+    {
+      id: 'ease-in-out',
+      label: 'Ease In-Out',
+      easing: 'cubic-bezier',
+      bezier: [0.42, 0.0, 0.58, 1.0],
+    },
+    {
+      id: 'constant-power',
+      label: 'Const Power',
+      easing: 'cubic-bezier',
+      bezier:
+        direction === 'falling'
+          ? [0.35, 0.0, 0.65, 0.45]
+          : [0.35, 0.55, 0.65, 1.0],
+    },
+    {
+      id: 'exponential',
+      label: 'Exp Fade',
+      easing: 'cubic-bezier',
+      bezier:
+        direction === 'falling'
+          ? [0.15, 0.62, 0.37, 0.98]
+          : [0.63, 0.02, 0.85, 0.38],
+    },
+    { id: 'hold', label: 'Hold (Step)', easing: 'hold' },
+  ];
+}
+
 export const DEFAULT_BEZIER: CubicBezierTuple = [0.42, 0, 0.58, 1];
 
 export function clampBezierTuple(bezier?: CubicBezierTuple): CubicBezierTuple {
@@ -46,6 +132,96 @@ export function clampBezierTuple(bezier?: CubicBezierTuple): CubicBezierTuple {
     Math.max(0, Math.min(1, Number.isFinite(x2) ? x2 : 0.58)),
     Math.max(-2, Math.min(3, Number.isFinite(y2) ? y2 : 1)),
   ];
+}
+
+export function clampAudioBezierTuple(bezier?: CubicBezierTuple): CubicBezierTuple {
+  const [x1, y1, x2, y2] = clampBezierTuple(bezier);
+  return [
+    x1,
+    Math.max(0, Math.min(1, y1)),
+    x2,
+    Math.max(0, Math.min(1, y2)),
+  ];
+}
+
+const EXP_FADE_K = 4;
+const EXP_FADE_DENOM = Math.exp(EXP_FADE_K) - 1;
+
+/**
+ * Evaluates a clip-level audio fade multiplier in [0, 1] at normalized time progress `progress` in [0, 1]
+ * moving left-to-right across the fade window.
+ * - `direction === 'in'`: monotonically rises from 0 (at p=0) to 1 (at p=1).
+ * - `direction === 'out'`: monotonically falls from 1 (at p=0) to 0 (at p=1).
+ */
+export function evaluateAudioFadeCurve(
+  progress: number,
+  direction: 'in' | 'out',
+  curve: AudioFadeCurve = 'linear'
+): number {
+  const p = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  if (p <= 0) return direction === 'in' ? 0 : 1;
+  if (p >= 1) return direction === 'in' ? 1 : 0;
+
+  switch (curve) {
+    case 'constant-power':
+      return direction === 'in'
+        ? Math.sin((Math.PI * 0.5) * p)
+        : Math.cos((Math.PI * 0.5) * p);
+    case 'exponential': {
+      const u = direction === 'in' ? p : 1 - p;
+      return (Math.exp(EXP_FADE_K * u) - 1) / EXP_FADE_DENOM;
+    }
+    case 's-curve':
+      return direction === 'in'
+        ? 0.5 * (1 - Math.cos(Math.PI * p))
+        : 0.5 * (1 + Math.cos(Math.PI * p));
+    case 'ease-in': {
+      const e = solveCubicBezier(p, [0.42, 0, 1, 1]);
+      return direction === 'in' ? e : 1 - e;
+    }
+    case 'ease-out': {
+      const e = solveCubicBezier(p, [0, 0, 0.58, 1]);
+      return direction === 'in' ? e : 1 - e;
+    }
+    case 'linear':
+    default:
+      return direction === 'in' ? p : 1 - p;
+  }
+}
+
+/**
+ * Converts a linear audio gain multiplier [0..2] into a human-readable decibel string.
+ */
+export function formatGainDb(gain: number): string {
+  if (!Number.isFinite(gain) || gain <= 1e-4) return '-∞ dB';
+  const db = 20 * Math.log10(gain);
+  if (Math.abs(db) < 0.05) return '0.0 dB';
+  return `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`;
+}
+
+/**
+ * Returns a concise display label describing a keyframe's outgoing interpolation curve.
+ */
+export function describeKeyframeEasing(
+  kf: Pick<Keyframe, 'easing' | 'bezier'>,
+  mode: 'video' | 'audio' = 'video',
+  direction: 'rising' | 'falling' = 'rising'
+): string {
+  if (kf.easing === 'linear') return 'Linear';
+  if (kf.easing === 'hold') return 'Hold';
+  const bz = clampBezierTuple(kf.bezier);
+  const presets =
+    mode === 'audio' ? getAudioEasingPresets(direction) : EASING_PRESETS;
+  const matched = presets.find(
+    (p) =>
+      p.easing === 'cubic-bezier' &&
+      p.bezier &&
+      Math.abs(p.bezier[0] - bz[0]) < 0.03 &&
+      Math.abs(p.bezier[1] - bz[1]) < 0.03 &&
+      Math.abs(p.bezier[2] - bz[2]) < 0.03 &&
+      Math.abs(p.bezier[3] - bz[3]) < 0.03
+  );
+  return matched ? matched.label : 'Custom';
 }
 
 function sampleCubic(a: number, b: number, c: number, s: number): number {

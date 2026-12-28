@@ -8,14 +8,18 @@ import {
   Rewind,
   Sparkles,
   Timer,
+  Trash2,
   Unlink2,
   Upload,
   Volume2,
 } from 'lucide-react';
 import {
   TICKS_PER_SECOND,
+  type AudioFadeCurve,
   type ClipTransition,
+  type Keyframe,
   type MaskAnimatableChannel,
+  type TimelineFps,
   type VideoAnimatableChannel,
 } from '@core/document/types';
 import {
@@ -24,13 +28,153 @@ import {
   getDefaultChannelValue,
 } from '@core/timeline/evaluator';
 import {
+  AUDIO_FADE_CURVE_OPTIONS,
+  describeKeyframeEasing,
   evaluateChannel,
+  formatGainDb,
   getKeyframeNeighbors,
+  sortKeyframes,
+  upsertKeyframe,
 } from '@core/timeline/keyframes';
 import { COLLAGE_MOTION_PRESETS } from '@core/timeline/motionPresets';
-import { formatTimecode } from '@core/timeline/timebase';
+import { formatTimecode, parseTimecode } from '@core/timeline/timebase';
 import { EasingCurveEditor } from '@ui/components/EasingCurveEditor';
+import { resolveNonCollidingKeyframeTick } from '@ui/timeline/TimelineCanvas';
 import { useEditorStore } from '@ui/store/useEditorStore';
+
+interface AudioKeyframeRowProps {
+  kf: Keyframe;
+  nextKf: Keyframe | null;
+  clipInTick: number;
+  clipOutTick: number;
+  fps: TimelineFps;
+  isSelected: boolean;
+  isAtPlayhead: boolean;
+  occupiedTicks: ReadonlySet<number>;
+  onSelect: () => void;
+  onMove: (nextTick: number, nextValue: number) => void;
+  onRemove: () => void;
+}
+
+const AudioKeyframeTimestampRow: React.FC<AudioKeyframeRowProps> = ({
+  kf,
+  nextKf,
+  clipInTick,
+  clipOutTick,
+  fps,
+  isSelected,
+  isAtPlayhead,
+  occupiedTicks,
+  onSelect,
+  onMove,
+  onRemove,
+}) => {
+  const [tcDraft, setTcDraft] = useState<string | null>(null);
+  const [pctDraft, setPctDraft] = useState<string | null>(null);
+
+  const tcFormatted = formatTimecode(kf.tick, fps);
+  const relSec = (kf.tick - clipInTick) / TICKS_PER_SECOND;
+  const pctVal = Math.round(kf.value * 100);
+  const segDir: 'rising' | 'falling' =
+    nextKf && nextKf.value < kf.value - 1e-4 ? 'falling' : 'rising';
+  const curveBadge = nextKf
+    ? describeKeyframeEasing(kf, 'audio', segDir)
+    : 'End';
+
+  return (
+    <div
+      className={`audio-kf-row ${isSelected ? 'selected' : ''} ${isAtPlayhead ? 'at-playhead' : ''}`}
+      onClick={onSelect}
+    >
+      <div className="audio-kf-time-col">
+        <input
+          className="audio-kf-tc-input"
+          aria-label="Keyframe Timestamp"
+          title="Sequence Timestamp (MM:SS:FF, MM:SS, or seconds)"
+          value={tcDraft ?? tcFormatted}
+          onClick={(e) => e.stopPropagation()}
+          onFocus={() => setTcDraft(tcFormatted)}
+          onChange={(e) => setTcDraft(e.target.value)}
+          onBlur={() => {
+            if (tcDraft !== null) {
+              const parsed = parseTimecode(tcDraft, fps);
+              if (parsed !== null) {
+                const safeTick = resolveNonCollidingKeyframeTick(
+                  parsed,
+                  occupiedTicks,
+                  clipInTick,
+                  clipOutTick
+                );
+                if (safeTick !== kf.tick) {
+                  onMove(safeTick, kf.value);
+                }
+              }
+            }
+            setTcDraft(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+            else if (e.key === 'Escape') {
+              setTcDraft(null);
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+        <span className="audio-kf-rel" title="Offset from clip start">
+          +{Math.max(0, relSec).toFixed(2)}s
+        </span>
+      </div>
+
+      <div className="audio-kf-gain-col">
+        <input
+          className="audio-kf-pct-input"
+          aria-label="Keyframe Volume Percent"
+          title="Volume Gain (0% to 200%)"
+          value={pctDraft ?? String(pctVal)}
+          onClick={(e) => e.stopPropagation()}
+          onFocus={() => setPctDraft(String(pctVal))}
+          onChange={(e) => setPctDraft(e.target.value)}
+          onBlur={() => {
+            if (pctDraft !== null) {
+              const parsed = Number(pctDraft.replace(/%/g, '').trim());
+              if (Number.isFinite(parsed)) {
+                const nextGain = Math.max(0, Math.min(2, Math.round(parsed) / 100));
+                if (Math.abs(nextGain - kf.value) > 1e-4) {
+                  onMove(kf.tick, nextGain);
+                }
+              }
+            }
+            setPctDraft(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+            else if (e.key === 'Escape') {
+              setPctDraft(null);
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+        <span className="audio-kf-db">{formatGainDb(kf.value)}</span>
+      </div>
+
+      <span className={`audio-kf-curve-tag ${nextKf ? '' : 'end'}`} title={nextKf ? 'Outgoing curve to next keyframe' : 'Final keyframe (edit incoming curve above)'}>
+        {curveBadge}
+      </span>
+
+      <button
+        type="button"
+        className="track-ctrl-btn"
+        title="Delete Keyframe"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove();
+        }}
+      >
+        <Trash2 size={10} />
+      </button>
+    </div>
+  );
+};
 
 interface ChannelRowProps {
   label: string;
@@ -242,6 +386,7 @@ export const MotionInspector: React.FC = () => {
   const setPlayheadTick = useEditorStore((s) => s.setPlayheadTick);
   const setSelectedKeyframe = useEditorStore((s) => s.setSelectedKeyframe);
   const [uniformScale, setUniformScale] = useState(true);
+  const [audioSegmentSide, setAudioSegmentSide] = useState<'outgoing' | 'incoming'>('outgoing');
 
   const tl = doc.timeline;
 
@@ -293,76 +438,43 @@ export const MotionInspector: React.FC = () => {
     );
   }, [doc, tl, selectedVideoClip, selectedLayer, playheadTick]);
 
-  // Active keyframe for Bezier Speed Graph editor (supports main, adjustment-mask, and audio keyframes)
+  // Active keyframe for Bezier Speed Graph editor (video channels & adjustment masks)
   const activeKeyframeInfo = useMemo(() => {
     if (!tl) return null;
-    if (selectedKeyframe) {
-      if (selectedKeyframe.clipKind === 'video') {
-        const vc = tl.videoClips.find((c) => c.id === selectedKeyframe.clipId);
-        if (vc && selectedKeyframe.adjustmentMaskId) {
-          const list =
-            vc.adjustmentMaskKeyframes?.[selectedKeyframe.adjustmentMaskId]?.[
-              selectedKeyframe.channel as MaskAnimatableChannel
-            ];
-          const kf = list?.find((k) => k.id === selectedKeyframe.keyframeId);
-          if (kf) {
-            const ownerLayer = doc.layers.find((l) => l.id === vc.layerId);
-            const amName =
-              ownerLayer?.adjustmentMasks?.find(
-                (m) => m.id === selectedKeyframe.adjustmentMaskId
-              )?.name ?? 'Adj Mask';
-            return {
-              clipKind: 'video' as const,
-              clipId: vc.id,
-              channel: selectedKeyframe.channel,
-              adjustmentMaskId: selectedKeyframe.adjustmentMaskId,
-              displayLabel: `${amName} · ${selectedKeyframe.channel}`,
-              keyframe: kf,
-            };
-          }
-        } else if (vc) {
-          const list = vc.keyframes[selectedKeyframe.channel as VideoAnimatableChannel];
-          const kf = list?.find((k) => k.id === selectedKeyframe.keyframeId);
-          if (kf) {
-            return {
-              clipKind: 'video' as const,
-              clipId: vc.id,
-              channel: selectedKeyframe.channel,
-              adjustmentMaskId: undefined,
-              displayLabel: selectedKeyframe.channel,
-              keyframe: kf,
-            };
-          }
-        }
-      } else if (selectedKeyframe.clipKind === 'audio') {
-        const ac = tl.audioClips.find((a) => a.id === selectedKeyframe.clipId);
-        const kf = ac?.keyframes.volume?.find(
-          (k) => k.id === selectedKeyframe.keyframeId
-        );
-        if (ac && kf) {
+    if (selectedKeyframe && selectedKeyframe.clipKind === 'video') {
+      const vc = tl.videoClips.find((c) => c.id === selectedKeyframe.clipId);
+      if (vc && selectedKeyframe.adjustmentMaskId) {
+        const list =
+          vc.adjustmentMaskKeyframes?.[selectedKeyframe.adjustmentMaskId]?.[
+            selectedKeyframe.channel as MaskAnimatableChannel
+          ];
+        const kf = list?.find((k) => k.id === selectedKeyframe.keyframeId);
+        if (kf) {
+          const ownerLayer = doc.layers.find((l) => l.id === vc.layerId);
+          const amName =
+            ownerLayer?.adjustmentMasks?.find(
+              (m) => m.id === selectedKeyframe.adjustmentMaskId
+            )?.name ?? 'Adj Mask';
           return {
-            clipKind: 'audio' as const,
-            clipId: ac.id,
-            channel: 'volume' as const,
-            adjustmentMaskId: undefined,
-            displayLabel: 'volume',
+            clipKind: 'video' as const,
+            clipId: vc.id,
+            channel: selectedKeyframe.channel,
+            adjustmentMaskId: selectedKeyframe.adjustmentMaskId,
+            displayLabel: `${amName} · ${selectedKeyframe.channel}`,
             keyframe: kf,
           };
         }
-      }
-    }
-    if (selectedAudioClip && !selectedVideoClip) {
-      const volList = selectedAudioClip.keyframes.volume;
-      if (volList && volList.length > 0) {
-        const exact = volList.find((k) => k.tick === playheadTick) ?? volList[0];
-        if (exact) {
+      } else if (vc) {
+        const list = vc.keyframes[selectedKeyframe.channel as VideoAnimatableChannel];
+        const kf = list?.find((k) => k.id === selectedKeyframe.keyframeId);
+        if (kf) {
           return {
-            clipKind: 'audio' as const,
-            clipId: selectedAudioClip.id,
-            channel: 'volume' as const,
+            clipKind: 'video' as const,
+            clipId: vc.id,
+            channel: selectedKeyframe.channel,
             adjustmentMaskId: undefined,
-            displayLabel: 'volume',
-            keyframe: exact,
+            displayLabel: selectedKeyframe.channel,
+            keyframe: kf,
           };
         }
       }
@@ -415,7 +527,6 @@ export const MotionInspector: React.FC = () => {
     doc.layers,
     tl,
     selectedKeyframe,
-    selectedAudioClip,
     selectedVideoClip,
     selectedLayer,
     playheadTick,
@@ -425,16 +536,227 @@ export const MotionInspector: React.FC = () => {
 
   // Audio-only clip inspector
   if (selectedAudioClip && !selectedVideoClip) {
-    const volKfs = selectedAudioClip.keyframes.volume;
-    const hasVolKf = Boolean(volKfs && volKfs.length > 0);
-    const rawGain = evaluateChannel(volKfs, playheadTick, selectedAudioClip.gain);
-    const curGain = evaluateAudioClipGainAtTick(selectedAudioClip, playheadTick);
-    const { prev: prevVol, at: atVol, next: nextVol } = getKeyframeNeighbors(
-      volKfs,
-      playheadTick
+    const sortedVolKfs = selectedAudioClip.keyframes.volume?.length
+      ? sortKeyframes(selectedAudioClip.keyframes.volume)
+      : [];
+    const hasVolKf = sortedVolKfs.length > 0;
+    const isPlayheadInClip =
+      playheadTick >= selectedAudioClip.inTick && playheadTick <= selectedAudioClip.outTick;
+    const clampedTargetTick = Math.max(
+      selectedAudioClip.inTick,
+      Math.min(selectedAudioClip.outTick, playheadTick)
     );
+    const rawGain = evaluateChannel(sortedVolKfs, clampedTargetTick, selectedAudioClip.gain);
+    const effectiveGain = evaluateAudioClipGainAtTick(
+      selectedAudioClip,
+      Math.min(selectedAudioClip.outTick - 0.1, clampedTargetTick)
+    );
+    const sliderGain = hasVolKf ? rawGain : selectedAudioClip.gain;
+    const fadeDiffers =
+      isPlayheadInClip && Math.abs(effectiveGain - sliderGain) > 0.008;
+
+    const { prev: prevVol, at: atVol, next: nextVol } = getKeyframeNeighbors(
+      sortedVolKfs,
+      clampedTargetTick
+    );
+
+    const clipDurTicks = Math.max(60, selectedAudioClip.outTick - selectedAudioClip.inTick);
+    const clipDurSec = clipDurTicks / TICKS_PER_SECOND;
     const fadeInSec = selectedAudioClip.fadeInTicks / TICKS_PER_SECOND;
     const fadeOutSec = selectedAudioClip.fadeOutTicks / TICKS_PER_SECOND;
+    const fadeInCurve: AudioFadeCurve = selectedAudioClip.fadeInCurve ?? 'linear';
+    const fadeOutCurve: AudioFadeCurve = selectedAudioClip.fadeOutCurve ?? 'linear';
+    const maxFadeSliderSec = Math.max(1, Math.round(clipDurSec * 20) / 20);
+
+    // Resolve active audio curve segment (always edits a real [fromKf -> toKf] transition!)
+    let audioSegment: {
+      fromKf: Keyframe;
+      toKf: Keyframe;
+      role: 'outgoing' | 'incoming';
+      canSwitchSide: boolean;
+    } | null = null;
+
+    if (sortedVolKfs.length >= 2) {
+      let selIdx = -1;
+      if (
+        selectedKeyframe?.clipKind === 'audio' &&
+        selectedKeyframe.clipId === selectedAudioClip.id
+      ) {
+        selIdx = sortedVolKfs.findIndex((k) => k.id === selectedKeyframe.keyframeId);
+      }
+
+      if (selIdx >= 0) {
+        const isFirst = selIdx === 0;
+        const isLast = selIdx === sortedVolKfs.length - 1;
+        const canSwitchSide = !isFirst && !isLast;
+        if (isLast || (canSwitchSide && audioSegmentSide === 'incoming')) {
+          audioSegment = {
+            fromKf: sortedVolKfs[selIdx - 1],
+            toKf: sortedVolKfs[selIdx],
+            role: 'incoming',
+            canSwitchSide,
+          };
+        } else {
+          audioSegment = {
+            fromKf: sortedVolKfs[selIdx],
+            toKf: sortedVolKfs[selIdx + 1],
+            role: 'outgoing',
+            canSwitchSide,
+          };
+        }
+      } else {
+        // Select the segment actively containing the playhead (never silently defaulting to index 0!)
+        let segIdx = 0;
+        for (let i = 0; i < sortedVolKfs.length - 1; i++) {
+          if (clampedTargetTick >= sortedVolKfs[i].tick) {
+            segIdx = i;
+          }
+        }
+        audioSegment = {
+          fromKf: sortedVolKfs[segIdx],
+          toKf: sortedVolKfs[segIdx + 1],
+          role: 'outgoing',
+          canSwitchSide: false,
+        };
+      }
+    }
+
+    const applyQuickFadeInKeyframes = () => {
+      const baseGain = Math.max(0.1, selectedAudioClip.gain || 1);
+      const fadeDur = Math.max(
+        60,
+        Math.min(Math.round(clipDurTicks * 0.45), Math.round(2 * TICKS_PER_SECOND))
+      );
+      const tStart = selectedAudioClip.inTick;
+      const tEnd = Math.min(selectedAudioClip.outTick, tStart + fadeDur);
+      updateAudioClip(
+        selectedAudioClip.id,
+        (c) => {
+          let list = upsertKeyframe(c.keyframes.volume, {
+            tick: tStart,
+            value: 0,
+            easing: 'cubic-bezier',
+            bezier: [0.35, 0.55, 0.65, 1.0], // Const Power rising
+          });
+          list = upsertKeyframe(list, {
+            tick: tEnd,
+            value: baseGain,
+            easing: 'linear',
+          });
+          return { ...c, keyframes: { volume: list } };
+        },
+        'Apply Audio Fade-In Keyframes'
+      );
+      const nextClip = useEditorStore
+        .getState()
+        .document.timeline?.audioClips.find((a) => a.id === selectedAudioClip.id);
+      const startKf = nextClip?.keyframes.volume?.find((k) => k.tick === tStart);
+      if (startKf) {
+        setSelectedKeyframe({
+          clipKind: 'audio',
+          clipId: selectedAudioClip.id,
+          channel: 'volume',
+          keyframeId: startKf.id,
+        });
+      }
+    };
+
+    const applyQuickFadeOutKeyframes = () => {
+      const baseGain = Math.max(0.1, selectedAudioClip.gain || 1);
+      const fadeDur = Math.max(
+        60,
+        Math.min(Math.round(clipDurTicks * 0.45), Math.round(2 * TICKS_PER_SECOND))
+      );
+      const tEnd = selectedAudioClip.outTick;
+      const tStart = Math.max(selectedAudioClip.inTick, tEnd - fadeDur);
+      updateAudioClip(
+        selectedAudioClip.id,
+        (c) => {
+          let list = upsertKeyframe(c.keyframes.volume, {
+            tick: tStart,
+            value: baseGain,
+            easing: 'cubic-bezier',
+            bezier: [0.15, 0.62, 0.37, 0.98], // Exp Fade constant-dB decay
+          });
+          list = upsertKeyframe(list, {
+            tick: tEnd,
+            value: 0,
+            easing: 'linear',
+          });
+          return { ...c, keyframes: { volume: list } };
+        },
+        'Apply Audio Fade-Out Keyframes'
+      );
+      const nextClip = useEditorStore
+        .getState()
+        .document.timeline?.audioClips.find((a) => a.id === selectedAudioClip.id);
+      const startKf = nextClip?.keyframes.volume?.find((k) => k.tick === tStart);
+      if (startKf) {
+        setSelectedKeyframe({
+          clipKind: 'audio',
+          clipId: selectedAudioClip.id,
+          channel: 'volume',
+          keyframeId: startKf.id,
+        });
+      }
+    };
+
+    const applyQuickDuckDip = () => {
+      const baseGain = Math.max(0.2, selectedAudioClip.gain || 1);
+      const duckGain = Math.round(baseGain * 0.25 * 100) / 100;
+      const ramp = Math.max(30, Math.min(Math.round(0.45 * TICKS_PER_SECOND), Math.round(clipDurTicks * 0.14)));
+      const hold = Math.max(60, Math.min(Math.round(1.0 * TICKS_PER_SECOND), Math.round(clipDurTicks * 0.26)));
+      const halfSpan = Math.round(hold * 0.5) + ramp;
+      const center = Math.max(
+        selectedAudioClip.inTick + halfSpan,
+        Math.min(selectedAudioClip.outTick - halfSpan, clampedTargetTick)
+      );
+      const t0 = Math.max(selectedAudioClip.inTick, center - halfSpan);
+      const t1 = Math.max(t0 + 10, center - Math.round(hold * 0.5));
+      const t2 = Math.min(selectedAudioClip.outTick - 10, center + Math.round(hold * 0.5));
+      const t3 = Math.min(selectedAudioClip.outTick, t2 + ramp);
+      updateAudioClip(
+        selectedAudioClip.id,
+        (c) => {
+          let list = upsertKeyframe(c.keyframes.volume, {
+            tick: t0,
+            value: baseGain,
+            easing: 'cubic-bezier',
+            bezier: [0.42, 0, 0.58, 1],
+          });
+          list = upsertKeyframe(list, { tick: t1, value: duckGain, easing: 'linear' });
+          list = upsertKeyframe(list, {
+            tick: t2,
+            value: duckGain,
+            easing: 'cubic-bezier',
+            bezier: [0.42, 0, 0.58, 1],
+          });
+          list = upsertKeyframe(list, { tick: t3, value: baseGain, easing: 'linear' });
+          return { ...c, keyframes: { volume: list } };
+        },
+        'Add Audio Duck Dip'
+      );
+    };
+
+    const smoothAllAudioKeyframes = () => {
+      if (sortedVolKfs.length < 2) return;
+      updateAudioClip(
+        selectedAudioClip.id,
+        (c) => {
+          const list = sortKeyframes(c.keyframes.volume ?? []).map((k, idx, arr) =>
+            idx < arr.length - 1 && k.easing !== 'hold'
+              ? {
+                  ...k,
+                  easing: 'cubic-bezier' as const,
+                  bezier: [0.42, 0, 0.58, 1] as [number, number, number, number],
+                }
+              : k
+          );
+          return { ...c, keyframes: { volume: list } };
+        },
+        'Smooth All Audio Curves (Ease In-Out)'
+      );
+    };
 
     return (
       <div className="motion-inspector-root">
@@ -449,7 +771,7 @@ export const MotionInspector: React.FC = () => {
           <div className="motion-meta-pills">
             <span>
               In {formatTimecode(selectedAudioClip.inTick, tl.fps)} → Out{' '}
-              {formatTimecode(selectedAudioClip.outTick, tl.fps)}
+              {formatTimecode(selectedAudioClip.outTick, tl.fps)} ({clipDurSec.toFixed(1)}s)
             </span>
             {selectedAudioClip.linkedVideoClipId && (
               <button
@@ -463,6 +785,20 @@ export const MotionInspector: React.FC = () => {
             )}
           </div>
 
+          {!isPlayheadInClip && (
+            <div className="audio-playhead-notice">
+              <span>Playhead is outside this clip</span>
+              <button
+                type="button"
+                className="mini-chip"
+                onClick={() => setPlayheadTick(selectedAudioClip.inTick)}
+              >
+                Jump In
+              </button>
+            </div>
+          )}
+
+          {/* Volume Gain & Keyframe Navigation */}
           <div className="motion-channel-row" style={{ marginTop: 10 }}>
             <div className="motion-channel-head">
               <button
@@ -488,7 +824,7 @@ export const MotionInspector: React.FC = () => {
                   } else {
                     setAudioVolumeKeyframe(
                       selectedAudioClip.id,
-                      playheadTick,
+                      clampedTargetTick,
                       selectedAudioClip.gain
                     );
                   }
@@ -522,7 +858,7 @@ export const MotionInspector: React.FC = () => {
                   title={
                     atVol
                       ? 'Remove Volume Keyframe at Playhead'
-                      : 'Add Volume Keyframe at Playhead'
+                      : 'Add Volume Keyframe at Playhead (clamped inside clip)'
                   }
                   onClick={() => {
                     if (atVol) {
@@ -534,7 +870,8 @@ export const MotionInspector: React.FC = () => {
                       });
                       setSelectedKeyframe(null);
                     } else {
-                      setAudioVolumeKeyframe(selectedAudioClip.id, playheadTick, rawGain);
+                      if (!isPlayheadInClip) setPlayheadTick(clampedTargetTick);
+                      setAudioVolumeKeyframe(selectedAudioClip.id, clampedTargetTick, rawGain);
                     }
                   }}
                 >
@@ -559,7 +896,9 @@ export const MotionInspector: React.FC = () => {
                   <ChevronRight size={11} />
                 </button>
               </div>
-              <span className="motion-channel-val">{Math.round(curGain * 100)}%</span>
+              <span className="motion-channel-val" title={formatGainDb(sliderGain)}>
+                {Math.round(sliderGain * 100)}%
+              </span>
             </div>
             <input
               className="motion-channel-slider"
@@ -567,15 +906,15 @@ export const MotionInspector: React.FC = () => {
               min={0}
               max={2}
               step={0.02}
-              value={hasVolKf ? rawGain : selectedAudioClip.gain}
+              value={sliderGain}
               onChange={(e) => {
                 const v = Number(e.target.value);
                 if (hasVolKf) {
                   setAudioVolumeKeyframe(
                     selectedAudioClip.id,
-                    playheadTick,
+                    clampedTargetTick,
                     v,
-                    `avol:${selectedAudioClip.id}:${playheadTick}`
+                    `avol:${selectedAudioClip.id}:${clampedTargetTick}`
                   );
                 } else {
                   updateAudioClip(
@@ -587,8 +926,17 @@ export const MotionInspector: React.FC = () => {
                 }
               }}
             />
+            <div className="audio-gain-subrow">
+              <span>Level: {formatGainDb(sliderGain)}</span>
+              {fadeDiffers && (
+                <span className="audio-effective-badge">
+                  Output w/ Fade: {Math.round(effectiveGain * 100)}% ({formatGainDb(effectiveGain)})
+                </span>
+              )}
+            </div>
           </div>
 
+          {/* Fade In Duration + Curve Shape */}
           <div className="motion-channel-row">
             <div className="motion-channel-head">
               <span className="motion-channel-label">Fade In</span>
@@ -598,9 +946,9 @@ export const MotionInspector: React.FC = () => {
               className="motion-channel-slider"
               type="range"
               min={0}
-              max={4}
+              max={maxFadeSliderSec}
               step={0.05}
-              value={fadeInSec}
+              value={Math.min(maxFadeSliderSec, fadeInSec)}
               onChange={(e) =>
                 updateAudioClip(
                   selectedAudioClip.id,
@@ -613,8 +961,28 @@ export const MotionInspector: React.FC = () => {
                 )
               }
             />
+            <div className="audio-fade-curve-pills">
+              {AUDIO_FADE_CURVE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`mini-chip ${fadeInCurve === opt.id ? 'active' : ''}`}
+                  title={opt.description}
+                  onClick={() =>
+                    updateAudioClip(
+                      selectedAudioClip.id,
+                      (c) => ({ ...c, fadeInCurve: opt.id }),
+                      `Set Fade In Curve (${opt.label})`
+                    )
+                  }
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
           </div>
 
+          {/* Fade Out Duration + Curve Shape */}
           <div className="motion-channel-row">
             <div className="motion-channel-head">
               <span className="motion-channel-label">Fade Out</span>
@@ -624,9 +992,9 @@ export const MotionInspector: React.FC = () => {
               className="motion-channel-slider"
               type="range"
               min={0}
-              max={4}
+              max={maxFadeSliderSec}
               step={0.05}
-              value={fadeOutSec}
+              value={Math.min(maxFadeSliderSec, fadeOutSec)}
               onChange={(e) =>
                 updateAudioClip(
                   selectedAudioClip.id,
@@ -639,8 +1007,28 @@ export const MotionInspector: React.FC = () => {
                 )
               }
             />
+            <div className="audio-fade-curve-pills">
+              {AUDIO_FADE_CURVE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`mini-chip ${fadeOutCurve === opt.id ? 'active' : ''}`}
+                  title={opt.description}
+                  onClick={() =>
+                    updateAudioClip(
+                      selectedAudioClip.id,
+                      (c) => ({ ...c, fadeOutCurve: opt.id }),
+                      `Set Fade Out Curve (${opt.label})`
+                    )
+                  }
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
           </div>
 
+          {/* Speed & Reverse */}
           <div className="motion-channel-row">
             <div className="motion-channel-head">
               <span className="motion-channel-label">Speed</span>
@@ -683,30 +1071,174 @@ export const MotionInspector: React.FC = () => {
           </div>
         </div>
 
-        {activeKeyframeInfo && (
+        {/* Audio Keyframe Timestamps & Quick Envelopes */}
+        <div className="figma-section">
+          <div className="figma-section-title-row">
+            <span>Volume Keyframe Timestamps ({sortedVolKfs.length})</span>
+          </div>
+
+          <div className="audio-quick-envelope-bar">
+            <button
+              type="button"
+              className="mini-chip"
+              title="Insert Constant-Power Fade-In keyframes at clip start"
+              onClick={applyQuickFadeInKeyframes}
+            >
+              + Fade In
+            </button>
+            <button
+              type="button"
+              className="mini-chip"
+              title="Insert Exponential (dB) Fade-Out keyframes at clip end"
+              onClick={applyQuickFadeOutKeyframes}
+            >
+              + Fade Out
+            </button>
+            <button
+              type="button"
+              className="mini-chip"
+              title="Insert smooth voiceover volume duck dip around playhead"
+              onClick={applyQuickDuckDip}
+            >
+              + Duck Dip
+            </button>
+            {sortedVolKfs.length >= 2 && (
+              <button
+                type="button"
+                className="mini-chip"
+                title="Apply Ease In-Out S-curve to all volume segments"
+                onClick={smoothAllAudioKeyframes}
+              >
+                Smooth All
+              </button>
+            )}
+          </div>
+
+          {sortedVolKfs.length === 0 ? (
+            <p className="audio-kf-empty-hint">
+              Click the yellow volume line on the timeline, click ◇ above, or use a quick envelope button to place timestamped audio keyframes.
+            </p>
+          ) : (
+            <div className="audio-kf-list">
+              {sortedVolKfs.map((kf, idx) => {
+                const nextKf = sortedVolKfs[idx + 1] ?? null;
+                const isSel =
+                  selectedKeyframe?.clipKind === 'audio' &&
+                  selectedKeyframe.clipId === selectedAudioClip.id &&
+                  selectedKeyframe.keyframeId === kf.id;
+                const occupied = new Set(
+                  sortedVolKfs.filter((o) => o.id !== kf.id).map((o) => o.tick)
+                );
+                return (
+                  <AudioKeyframeTimestampRow
+                    key={kf.id}
+                    kf={kf}
+                    nextKf={nextKf}
+                    clipInTick={selectedAudioClip.inTick}
+                    clipOutTick={selectedAudioClip.outTick}
+                    fps={tl.fps}
+                    isSelected={isSel}
+                    isAtPlayhead={kf.tick === playheadTick}
+                    occupiedTicks={occupied}
+                    onSelect={() => {
+                      setPlayheadTick(kf.tick);
+                      setSelectedKeyframe({
+                        clipKind: 'audio',
+                        clipId: selectedAudioClip.id,
+                        channel: 'volume',
+                        keyframeId: kf.id,
+                      });
+                    }}
+                    onMove={(nextTick, nextValue) =>
+                      editKeyframe({
+                        clipKind: 'audio',
+                        clipId: selectedAudioClip.id,
+                        channel: 'volume',
+                        action: {
+                          type: 'move',
+                          keyframeId: kf.id,
+                          nextTick,
+                          nextValue,
+                        },
+                      })
+                    }
+                    onRemove={() => {
+                      editKeyframe({
+                        clipKind: 'audio',
+                        clipId: selectedAudioClip.id,
+                        channel: 'volume',
+                        action: { type: 'remove', keyframeIdOrTick: kf.id },
+                      });
+                      if (isSel) setSelectedKeyframe(null);
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Direction-Aware Audio Segment Curve Editor */}
+        {sortedVolKfs.length === 1 && (
           <div className="figma-section">
             <div className="figma-section-title-row">
-              <span>
-                Keyframe Easing · {activeKeyframeInfo.displayLabel} @{' '}
-                {formatTimecode(activeKeyframeInfo.keyframe.tick, tl.fps)}
-              </span>
+              <span>Volume Curve Fitting</span>
+            </div>
+            <p className="audio-kf-empty-hint">
+              Add a 2nd keyframe at another timestamp to shape the fade / easing curve between them.
+            </p>
+          </div>
+        )}
+
+        {audioSegment && (
+          <div className="figma-section">
+            <div className="figma-section-title-row">
+              <span>Segment Curve Fitting</span>
+              {audioSegment.canSwitchSide && (
+                <div className="seg-pill-bar cols-2" style={{ width: 122 }}>
+                  <button
+                    type="button"
+                    className={`seg-pill ${audioSegment.role === 'incoming' ? 'active' : ''}`}
+                    onClick={() => setAudioSegmentSide('incoming')}
+                  >
+                    Prev Seg
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-pill ${audioSegment.role === 'outgoing' ? 'active' : ''}`}
+                    onClick={() => setAudioSegmentSide('outgoing')}
+                  >
+                    Next Seg
+                  </button>
+                </div>
+              )}
             </div>
             <EasingCurveEditor
-              easing={activeKeyframeInfo.keyframe.easing}
-              bezier={activeKeyframeInfo.keyframe.bezier}
+              mode="audio"
+              easing={audioSegment.fromKf.easing}
+              bezier={audioSegment.fromKf.bezier}
+              fromValue={audioSegment.fromKf.value}
+              toValue={audioSegment.toKf.value}
+              fromTimeLabel={formatTimecode(audioSegment.fromKf.tick, tl.fps)}
+              toTimeLabel={formatTimecode(audioSegment.toKf.tick, tl.fps)}
+              fromValueLabel={`${Math.round(audioSegment.fromKf.value * 100)}%`}
+              toValueLabel={`${Math.round(audioSegment.toKf.value * 100)}%`}
+              durationSec={
+                (audioSegment.toKf.tick - audioSegment.fromKf.tick) / TICKS_PER_SECOND
+              }
+              segmentRole={audioSegment.role}
               onChange={(easing, bezier) =>
                 editKeyframe({
-                  clipKind: activeKeyframeInfo.clipKind,
-                  clipId: activeKeyframeInfo.clipId,
-                  channel: activeKeyframeInfo.channel,
-                  adjustmentMaskId: activeKeyframeInfo.adjustmentMaskId,
+                  clipKind: 'audio',
+                  clipId: selectedAudioClip.id,
+                  channel: 'volume',
                   action: {
                     type: 'easing',
-                    keyframeId: activeKeyframeInfo.keyframe.id,
+                    keyframeId: audioSegment!.fromKf.id,
                     easing,
                     bezier,
                   },
-                  coalesceKey: `kf-ease:${activeKeyframeInfo.keyframe.id}`,
+                  coalesceKey: `kf-ease:${audioSegment!.fromKf.id}`,
                 })
               }
             />

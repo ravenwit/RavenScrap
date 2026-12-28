@@ -7,6 +7,7 @@ import {
   FilePlus2,
   FolderOpen,
   HardDrive,
+  HelpCircle,
   Image,
   ImagePlus,
   Maximize2,
@@ -61,6 +62,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   const cleanUnusedStorageMedia = useEditorStore((s) => s.cleanUnusedStorageMedia);
   const newProject = useEditorStore((s) => s.newProject);
   const setExportModalOpen = useEditorStore((s) => s.setExportModalOpen);
+  const isShortcutsHelpOpen = useEditorStore((s) => s.isShortcutsHelpOpen);
+  const toggleShortcutsHelp = useEditorStore((s) => s.toggleShortcutsHelp);
   const pushToast = useEditorStore((s) => s.pushToast);
 
   const handleSaveProjectZip = async () => {
@@ -98,7 +101,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className="brand-icon">
             <Feather size={15} strokeWidth={2.4} />
           </span>
-          <span className="hide-tablet">RavenScrap</span>
+          <span className="hide-compact">RavenScrap</span>
         </div>
 
         <input
@@ -112,7 +115,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           }}
         />
 
-        <span className="autosave-pill hide-tablet">
+        <span className="autosave-pill hide-compact">
           <span
             className="status-dot"
             style={{
@@ -147,7 +150,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => setWorkspaceMode('photo')}
           >
             <Image size={13} />
-            <span>Photo Studio</span>
+            <span>
+              Photo<span className="hide-compact"> Studio</span>
+            </span>
           </button>
           <button
             type="button"
@@ -157,7 +162,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => setWorkspaceMode('video')}
           >
             <Clapperboard size={13} />
-            <span>Video Motion</span>
+            <span>
+              Video<span className="hide-compact"> Motion</span>
+            </span>
           </button>
         </div>
 
@@ -196,7 +203,9 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={() => mediaInputRef.current?.click()}
         >
           <ImagePlus size={14} />
-          <span>{workspaceMode === 'video' ? 'Add Media' : 'Add Photos'}</span>
+          <span>
+            Add<span className="hide-compact">{workspaceMode === 'video' ? ' Media' : ' Photos'}</span>
+          </span>
         </button>
 
         <div className="topbar-pill-cluster">
@@ -220,7 +229,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </div>
 
-        <div className="topbar-pill-cluster hide-tablet">
+        <div className="topbar-pill-cluster hide-compact-md">
           <button
             type="button"
             className="cluster-icon-btn"
@@ -260,7 +269,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="topbar-group">
         {storageQuota && storageQuota.storedAssetBytes > 0 && (
           <div
-            className="storage-quota-pill hide-tablet"
+            className="storage-quota-pill hide-compact"
             title={`Local IndexedDB Media Cache: ${formatBytesCompact(storageQuota.storedAssetBytes)} across ${storageQuota.storedAssetCount} asset(s)`}
           >
             <HardDrive size={11} />
@@ -305,12 +314,13 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           type="button"
-          className="btn hide-tablet"
+          className="btn"
           title="Save Portable .ravenscrap.zip Project File"
+          aria-label="Save Project Archive"
           onClick={handleSaveProjectZip}
         >
           <FileArchive size={14} />
-          <span>Save .zip</span>
+          <span className="hide-compact">Save .zip</span>
         </button>
 
         <button
@@ -324,7 +334,19 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={() => setExportModalOpen(true)}
         >
           <Download size={14} />
-          <span>{workspaceMode === 'video' ? 'Export Video' : 'Export'}</span>
+          <span>
+            Export<span className="hide-compact">{workspaceMode === 'video' ? ' Video' : ''}</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`btn btn-icon ${isShortcutsHelpOpen ? 'btn-subtle-active' : ''}`}
+          title="Keyboard Shortcuts & Controls Guide (?)"
+          aria-label="Keyboard Shortcuts Guide"
+          onClick={toggleShortcutsHelp}
+        >
+          <HelpCircle size={15} />
         </button>
 
         <button
