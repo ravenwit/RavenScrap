@@ -666,6 +666,7 @@ function splitAudioClipPair(
     outTick: splitTick,
     sourceInTick: leftSourceIn,
     fadeOutTicks: 0,
+    fadeOutCurve: undefined,
     keyframes: splitVol.left ? { volume: splitVol.left } : {},
   };
 
@@ -675,6 +676,7 @@ function splitAudioClipPair(
     inTick: splitTick,
     sourceInTick: rightSourceIn,
     fadeInTicks: 0,
+    fadeInCurve: undefined,
     keyframes: splitVol.right ? { volume: splitVol.right } : {},
   };
 

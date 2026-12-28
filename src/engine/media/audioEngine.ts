@@ -5,6 +5,11 @@ import {
   type ProjectDocument,
 } from '@core/document/types';
 import { evaluateAudioClipGainAtTick } from '@core/timeline/evaluator';
+import {
+  evaluateAudioFadeCurve,
+  evaluateChannel,
+  sortKeyframes,
+} from '@core/timeline/keyframes';
 import { clampSpeed, mapTimelineTickToSourceTick, tickToSeconds } from '@core/timeline/timebase';
 import type { LoadedAssetRuntime } from '@engine/renderer/fragmentCache';
 import { computeBlobHash } from '@engine/storage/indexedDbStore';
@@ -221,28 +226,151 @@ function getAudibleAudioClips(doc: ProjectDocument): AudioClip[] {
   return tl.audioClips.filter((c) => allowedTrackIds.has(c.trackId));
 }
 
-function scheduleClipGainAutomation(
-  gainParam: AudioParam,
+export interface AudioGainParamLike {
+  setValueAtTime(value: number, startTime: number): unknown;
+  linearRampToValueAtTime(value: number, endTime: number): unknown;
+  setValueCurveAtTime(values: Float32Array | number[], startTime: number, duration: number): unknown;
+}
+
+function evalLeftLimitGain(
+  clip: AudioClip,
+  tStart: number,
+  tEnd: number,
+  isHoldSegment: boolean,
+  inFadeIn: boolean,
+  inFadeOut: boolean
+): number {
+  const clipDur = Math.max(1, clip.outTick - clip.inTick);
+  const fadeInDur = clip.fadeInTicks > 0 ? Math.min(clipDur, clip.fadeInTicks) : 0;
+  const fadeOutDur = clip.fadeOutTicks > 0 ? Math.min(clipDur, clip.fadeOutTicks) : 0;
+
+  // Base volume channel at right boundary (left-limit preserves hold value strictly before tEnd)
+  const sampleTick = isHoldSegment ? tStart : tEnd;
+  let gain = Math.max(
+    0,
+    Math.min(2, evaluateChannel(clip.keyframes.volume, sampleTick, clip.gain))
+  );
+
+  if (inFadeIn && fadeInDur > 0) {
+    const pIn = Math.max(0, Math.min(1, (tEnd - clip.inTick) / fadeInDur));
+    gain *= evaluateAudioFadeCurve(pIn, 'in', clip.fadeInCurve ?? 'linear');
+  }
+  if (inFadeOut && fadeOutDur > 0) {
+    const fadeOutStart = clip.outTick - fadeOutDur;
+    const pOut = Math.max(0, Math.min(1, (tEnd - fadeOutStart) / fadeOutDur));
+    gain *= evaluateAudioFadeCurve(pOut, 'out', clip.fadeOutCurve ?? 'linear');
+  }
+  return Math.max(0, Math.min(2, gain));
+}
+
+/**
+ * Schedules piecewise-exact Web Audio gain automation across `[startTick, endTick]`.
+ * Partitions at every volume keyframe and fade boundary so long timelines (up to hours),
+ * short fades, hold steps, and curved transitions remain exact with zero overlap errors.
+ */
+export function scheduleClipGainAutomation(
+  gainParam: AudioGainParamLike,
   clip: AudioClip,
   startTick: number,
   endTick: number,
   contextStartTime: number
 ): void {
-  const durTicks = Math.max(1, endTick - startTick);
-  const durSec = durTicks / TICKS_PER_SECOND;
-  // Sample volume + fade envelope at ~30Hz (or dense enough for smooth keyframes & fades)
-  const steps = Math.max(2, Math.min(2048, Math.ceil(durSec * 30) + 1));
-  const curve = new Float32Array(steps);
-  for (let i = 0; i < steps; i++) {
-    const t = startTick + (durTicks * i) / (steps - 1);
-    // Clamp slightly inside outTick so final sample doesn't drop prematurely if no fadeOut
-    const evalT = i === steps - 1 ? Math.max(startTick, endTick - 0.5) : t;
-    curve[i] = evaluateAudioClipGainAtTick(clip, evalT);
+  const safeStart = Math.max(clip.inTick, startTick);
+  const safeEnd = Math.min(clip.outTick, endTick);
+  if (safeEnd <= safeStart) {
+    gainParam.setValueAtTime(clip.gain, contextStartTime);
+    return;
   }
-  try {
-    gainParam.setValueCurveAtTime(curve, contextStartTime, Math.max(0.005, durSec));
-  } catch {
-    gainParam.setValueAtTime(curve[0] ?? clip.gain, contextStartTime);
+
+  const clipDur = Math.max(1, clip.outTick - clip.inTick);
+  const fadeInEnd =
+    clip.fadeInTicks > 0 ? clip.inTick + Math.min(clipDur, clip.fadeInTicks) : -1;
+  const fadeOutStart =
+    clip.fadeOutTicks > 0 ? clip.outTick - Math.min(clipDur, clip.fadeOutTicks) : -1;
+
+  const vKfs = clip.keyframes.volume?.length ? sortKeyframes(clip.keyframes.volume) : [];
+  const boundarySet = new Set<number>([safeStart, safeEnd]);
+  if (fadeInEnd > safeStart && fadeInEnd < safeEnd) boundarySet.add(fadeInEnd);
+  if (fadeOutStart > safeStart && fadeOutStart < safeEnd) boundarySet.add(fadeOutStart);
+  for (const kf of vKfs) {
+    if (kf.tick > safeStart && kf.tick < safeEnd) {
+      boundarySet.add(kf.tick);
+    }
+  }
+
+  const boundaries = Array.from(boundarySet).sort((a, b) => a - b);
+  const fadeInCurve = clip.fadeInCurve ?? 'linear';
+  const fadeOutCurve = clip.fadeOutCurve ?? 'linear';
+
+  for (let idx = 0; idx < boundaries.length - 1; idx++) {
+    const tA = boundaries[idx];
+    const tB = boundaries[idx + 1];
+    if (tB <= tA) continue;
+
+    const ctxA = contextStartTime + (tA - startTick) / TICKS_PER_SECOND;
+    const ctxB = contextStartTime + (tB - startTick) / TICKS_PER_SECOND;
+    const segDurSec = ctxB - ctxA;
+    if (segDurSec <= 0) continue;
+
+    // Identify keyframe segment spanning [tA, tB] (guaranteed no keyframes strictly inside (tA, tB))
+    let k0 = null;
+    let k1 = null;
+    for (const kf of vKfs) {
+      if (kf.tick <= tA) k0 = kf;
+      else if (kf.tick >= tB) {
+        k1 = kf;
+        break;
+      }
+    }
+
+    const isHoldSegment = Boolean(k0 && k1 && k0.easing === 'hold');
+    const kfIsConstant =
+      !k0 ||
+      !k1 ||
+      isHoldSegment ||
+      Math.abs(k1.value - k0.value) < 1e-6;
+    const kfIsCurved = !kfIsConstant && k0?.easing === 'cubic-bezier';
+
+    const inFadeIn = fadeInEnd > 0 && tA < fadeInEnd;
+    const inFadeOut = fadeOutStart >= 0 && tB > fadeOutStart;
+    const hasBothFades = inFadeIn && inFadeOut;
+    const hasNonLinearFade =
+      (inFadeIn && fadeInCurve !== 'linear') ||
+      (inFadeOut && fadeOutCurve !== 'linear');
+    const hasFadeAndRamp = (inFadeIn || inFadeOut) && !kfIsConstant;
+
+    const isCurved = kfIsCurved || hasBothFades || hasNonLinearFade || hasFadeAndRamp;
+    const isConstant = !inFadeIn && !inFadeOut && kfIsConstant;
+
+    const gStart = evaluateAudioClipGainAtTick(clip, tA);
+    const gEnd = evalLeftLimitGain(clip, tA, tB, isHoldSegment, inFadeIn, inFadeOut);
+
+    try {
+      if (isConstant || segDurSec <= 2e-4) {
+        gainParam.setValueAtTime(gStart, ctxA);
+      } else if (!isCurved || segDurSec <= 5e-4) {
+        gainParam.setValueAtTime(gStart, ctxA);
+        gainParam.linearRampToValueAtTime(gEnd, ctxB);
+      } else {
+        const steps = Math.max(8, Math.min(512, Math.ceil(segDurSec * 60) + 1));
+        const segCurve = new Float32Array(steps);
+        segCurve[0] = gStart;
+        segCurve[steps - 1] = gEnd;
+        for (let i = 1; i < steps - 1; i++) {
+          const t = tA + ((tB - tA) * i) / (steps - 1);
+          segCurve[i] = evaluateAudioClipGainAtTick(clip, t);
+        }
+        // Inset by 1us on each interior boundary so Web Audio engines (Blink/WebKit/Gecko)
+        // never reject adjacent events sharing an exact timestamp with setValueCurveAtTime.
+        const startInset = idx > 0 ? 1e-6 : 0;
+        const endInset = idx < boundaries.length - 2 ? 1e-6 : 0;
+        const curveStart = ctxA + startInset;
+        const safeDur = Math.max(1e-4, segDurSec - startInset - endInset);
+        gainParam.setValueCurveAtTime(segCurve, curveStart, safeDur);
+      }
+    } catch {
+      gainParam.setValueAtTime(gStart, ctxA);
+    }
   }
 }
 

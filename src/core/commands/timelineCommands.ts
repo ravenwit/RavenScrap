@@ -650,22 +650,33 @@ export function createSetAudioVolumeKeyframeCommand(
   clipId: string,
   tick: number,
   value: number,
-  coalesceKey?: string
+  coalesceKey?: string,
+  options?: {
+    easing?: KeyframeEasing;
+    bezier?: CubicBezierTuple;
+  }
 ): DocumentCommand {
   const clamped = Math.max(0, Math.min(2, value));
   return createUpdateAudioClipCommand(
     doc,
     clipId,
-    (ac) => ({
-      ...ac,
-      keyframes: {
-        volume: upsertKeyframe(ac.keyframes.volume, {
-          tick,
-          value: clamped,
-          easing: 'linear',
-        }),
-      },
-    }),
+    (ac) => {
+      const targetTick = Math.max(0, Math.round(tick));
+      const existing = ac.keyframes.volume?.find((k) => k.tick === targetTick);
+      const nextEasing = options?.easing ?? existing?.easing ?? 'linear';
+      const nextBezier = options?.bezier ?? existing?.bezier;
+      return {
+        ...ac,
+        keyframes: {
+          volume: upsertKeyframe(ac.keyframes.volume, {
+            tick: targetTick,
+            value: clamped,
+            easing: nextEasing,
+            bezier: nextEasing === 'cubic-bezier' ? nextBezier : undefined,
+          }),
+        },
+      };
+    },
     'Adjust Audio Volume Keyframe',
     coalesceKey
   );

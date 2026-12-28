@@ -5,6 +5,8 @@ import {
 
 export const MIN_PLAYBACK_SPEED = 0.25;
 export const MAX_PLAYBACK_SPEED = 4.0;
+export const MIN_SEQUENCE_DURATION_SECONDS = 2;
+export const MAX_SEQUENCE_DURATION_SECONDS = 14400; // 4 hours = 8,640,000 ticks
 export const ALLOWED_TIMELINE_FPS: readonly TimelineFps[] = [12, 24, 25, 30, 50, 60];
 
 /**
@@ -154,7 +156,8 @@ export function formatTimecode(tick: number, fps: TimelineFps): string {
 }
 
 /**
- * Parses MM:SS:FF, HH:MM:SS:FF, SS.ms, or pure numeric seconds into integer ticks.
+ * Parses MM:SS, MM:SS.ms, MM:SS:FF, HH:MM:SS:FF, unit strings (e.g. "15m", "1h30m", "45s"),
+ * or pure numeric seconds into integer ticks.
  */
 export function parseTimecode(input: string, fps: TimelineFps): number | null {
   const trimmed = input.trim();
@@ -163,6 +166,10 @@ export function parseTimecode(input: string, fps: TimelineFps): number | null {
   if (trimmed.includes(':')) {
     const parts = trimmed.split(':').map((p) => Number(p));
     if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      const [mm, ss] = parts;
+      return secondsToTick(mm * 60 + ss);
+    }
     if (parts.length === 3) {
       const [mm, ss, ff] = parts;
       const totalFrames = (mm * 60 + ss) * fps + ff;
@@ -174,6 +181,18 @@ export function parseTimecode(input: string, fps: TimelineFps): number | null {
       return frameIndexToTick(totalFrames, fps);
     }
     return null;
+  }
+
+  const unitMatch = trimmed.match(
+    /^(?:(\d+(?:\.\d+)?)\s*h)?\s*(?:(\d+(?:\.\d+)?)\s*m)?\s*(?:(\d+(?:\.\d+)?)\s*s)?$/i
+  );
+  if (unitMatch && (unitMatch[1] !== undefined || unitMatch[2] !== undefined || unitMatch[3] !== undefined)) {
+    const h = unitMatch[1] ? Number(unitMatch[1]) : 0;
+    const m = unitMatch[2] ? Number(unitMatch[2]) : 0;
+    const s = unitMatch[3] ? Number(unitMatch[3]) : 0;
+    const totalSec = h * 3600 + m * 60 + s;
+    if (!Number.isFinite(totalSec) || totalSec < 0) return null;
+    return secondsToTick(totalSec);
   }
 
   const seconds = Number(trimmed);

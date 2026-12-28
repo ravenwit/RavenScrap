@@ -20,11 +20,22 @@ import { registerDefaultPlugins } from '@plugins/index';
 import {
   audioGainToLocalY,
   buildTimelineRowLayout,
+  computeTimelineRulerSteps,
   localYToAudioGain,
   resolveNonCollidingKeyframeTick,
 } from '@ui/timeline/TimelineCanvas';
 import { isSupportedTimelineDropFile } from '@ui/timeline/TimelinePanel';
-import { useEditorStore } from '@ui/store/useEditorStore';
+import {
+  sliderToTimelineZoom,
+  timelineZoomToSlider,
+} from '@ui/timeline/TransportBar';
+import {
+  DEFAULT_AUDIO_TRACK_HEIGHT,
+  DEFAULT_VIDEO_TRACK_HEIGHT,
+  MAX_TIMELINE_ZOOM,
+  MIN_TIMELINE_ZOOM,
+  useEditorStore,
+} from '@ui/store/useEditorStore';
 
 function makeTwoLayerDoc(): ProjectDocument {
   const base = createEmptyDocument('Video Studio Integration');
@@ -975,6 +986,103 @@ describe('Video Motion Studio Store End-to-End Integration', () => {
     expect(isSupportedTimelineDropFile(new File([], 'photo.png', { type: 'image/png' }))).toBe(true);
     expect(isSupportedTimelineDropFile(new File([], 'notes.txt', { type: 'text/plain' }))).toBe(false);
     expect(isSupportedTimelineDropFile(new File([], 'doc.pdf', { type: 'application/pdf' }))).toBe(false);
+  });
+
+  it('supports extended multi-hour timelines, anchored Premiere zoom invariance, Fit toggle, vertical track zoom, adaptive ruler & shortcuts guide', () => {
+    const store = useEditorStore.getState();
+    store.setWorkspaceMode('video');
+    store.setTimelineViewportWidth(1000);
+
+    // 1. Extend sequence well past old 600s cap (e.g. 3600s = 1 hour + 30s extend)
+    store.updateSequenceSettings({ durationTicks: 3600 * TICKS_PER_SECOND });
+    expect(useEditorStore.getState().document.timeline!.durationTicks).toBe(
+      3600 * TICKS_PER_SECOND
+    );
+    store.extendTimelineDuration(30);
+    expect(useEditorStore.getState().document.timeline!.durationTicks).toBe(
+      3630 * TICKS_PER_SECOND
+    );
+
+    // 2. Logarithmic zoom slider round-trips cleanly across [0.05..1200] px/s
+    for (const z of [MIN_TIMELINE_ZOOM, 0.5, 5, 48, 96, 300, MAX_TIMELINE_ZOOM]) {
+      const s = timelineZoomToSlider(z);
+      expect(sliderToTimelineZoom(s)).toBeCloseTo(z, 3);
+    }
+
+    // 3. Cursor-anchored zoom maintains exact mathematical invariance: (tAnchor - s2) * z2 === anchorPx
+    store.setTimelineZoomAndScroll(50, 100); // visible window [100s, 120s]
+    const anchorPx = 400; // time under cursor = 100 + 400/50 = 108s
+    const anchorTimeSec = 100 + anchorPx / 50;
+    store.zoomTimelineByFactor(2.0, anchorPx); // zoom -> 100 px/s
+    const afterCursorZoom = useEditorStore.getState();
+    expect(afterCursorZoom.timelineZoomPxPerSec).toBeCloseTo(100, 6);
+    expect((anchorTimeSec - afterCursorZoom.timelineScrollSec) * afterCursorZoom.timelineZoomPxPerSec).toBeCloseTo(
+      anchorPx,
+      6
+    );
+
+    // 4. Playhead-anchored keyboard zoom keeps visible playhead pinned at exact pixel
+    store.setPlayheadTick(110 * TICKS_PER_SECOND); // pixel = (110 - 104) * 100 = 600px
+    const playheadPxBefore =
+      (110 - useEditorStore.getState().timelineScrollSec) *
+      useEditorStore.getState().timelineZoomPxPerSec;
+    store.zoomTimelineByFactor(1.5);
+    const afterKeyZoom = useEditorStore.getState();
+    const playheadPxAfter =
+      (110 - afterKeyZoom.timelineScrollSec) * afterKeyZoom.timelineZoomPxPerSec;
+    expect(playheadPxAfter).toBeCloseTo(playheadPxBefore, 5);
+
+    // 5. Premiere Fit-to-Sequence toggle (\) fits 1-hour sequence and toggles back cleanly
+    const beforeFitZoom = afterKeyZoom.timelineZoomPxPerSec;
+    const beforeFitScroll = afterKeyZoom.timelineScrollSec;
+    store.toggleFitTimelineToSequence();
+    const fitted = useEditorStore.getState();
+    expect(fitted.timelineScrollSec).toBe(0);
+    expect(fitted.timelineZoomPxPerSec).toBeCloseTo((1000 * 0.94) / 3630, 5);
+    store.toggleFitTimelineToSequence();
+    const restored = useEditorStore.getState();
+    expect(restored.timelineZoomPxPerSec).toBeCloseTo(beforeFitZoom, 5);
+    expect(restored.timelineScrollSec).toBeCloseTo(beforeFitScroll, 5);
+
+    // 6. Vertical Video / Audio / All track height zoom + pixel-locked layout
+    store.resetTimelineTrackHeights();
+    expect(useEditorStore.getState().timelineVideoTrackHeight).toBe(DEFAULT_VIDEO_TRACK_HEIGHT);
+    expect(useEditorStore.getState().timelineAudioTrackHeight).toBe(DEFAULT_AUDIO_TRACK_HEIGHT);
+
+    store.adjustTimelineTrackHeight('audio', 28);
+    expect(useEditorStore.getState().timelineAudioTrackHeight).toBe(DEFAULT_AUDIO_TRACK_HEIGHT + 28);
+    expect(useEditorStore.getState().timelineVideoTrackHeight).toBe(DEFAULT_VIDEO_TRACK_HEIGHT);
+
+    store.adjustTimelineTrackHeight('video', 20);
+    expect(useEditorStore.getState().timelineVideoTrackHeight).toBe(DEFAULT_VIDEO_TRACK_HEIGHT + 20);
+
+    const layout = buildTimelineRowLayout(
+      useEditorStore.getState().document.timeline!,
+      [],
+      useEditorStore.getState().document.layers,
+      {
+        video: useEditorStore.getState().timelineVideoTrackHeight,
+        audio: useEditorStore.getState().timelineAudioTrackHeight,
+      }
+    );
+    const vTrackRow = layout.rows.find((r) => r.kind === 'track' && r.track.kind === 'video');
+    const aTrackRow = layout.rows.find((r) => r.kind === 'track' && r.track.kind === 'audio');
+    expect(vTrackRow?.height).toBe(DEFAULT_VIDEO_TRACK_HEIGHT + 20);
+    expect(aTrackRow?.height).toBe(DEFAULT_AUDIO_TRACK_HEIGHT + 28);
+
+    // 7. Adaptive ruler never overlaps labels across [0.05..1200] px/s
+    for (const z of [0.05, 0.25, 1, 5, 24, 96, 300, 600, 1200]) {
+      const { majorStepTicks } = computeTimelineRulerSteps(z, 30);
+      const pxSpacing = (majorStepTicks / TICKS_PER_SECOND) * z;
+      expect(pxSpacing).toBeGreaterThanOrEqual(76 - 1e-6);
+    }
+
+    // 8. Adobe-style Shortcuts Help Guide modal hidden by default & toggles cleanly
+    expect(useEditorStore.getState().isShortcutsHelpOpen).toBe(false);
+    store.toggleShortcutsHelp();
+    expect(useEditorStore.getState().isShortcutsHelpOpen).toBe(true);
+    store.setShortcutsHelpOpen(false);
+    expect(useEditorStore.getState().isShortcutsHelpOpen).toBe(false);
   });
 
   afterEach(() => {

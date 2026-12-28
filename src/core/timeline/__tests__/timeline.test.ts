@@ -4,6 +4,7 @@ import {
   createDefaultColorAdjustments,
   createEmptyDocument,
   createFullPhotoLayer,
+  type AudioFadeCurve,
   type MediaAssetMeta,
   type ProjectDocument,
 } from '@core/document/types';
@@ -20,6 +21,7 @@ import {
   createPushClipToPhotoCommand,
   createRazorSplitCommand,
   createSetAdjustmentMaskChannelCommand,
+  createSetAudioVolumeKeyframeCommand,
   createSetVideoChannelValueCommand,
   createSyncClipFromPhotoCommand,
   createToggleAdjustmentMaskStopwatchCommand,
@@ -29,6 +31,7 @@ import { performRipSplit } from '@core/geometry/cutAndRip';
 import { sourceToCanvas } from '@core/geometry/polygon';
 import {
   ALLOWED_TIMELINE_FPS,
+  MAX_SEQUENCE_DURATION_SECONDS,
   clampSpeed,
   formatTimecode,
   getExportFrameTimingUs,
@@ -38,7 +41,10 @@ import {
   toEvenDimension,
 } from '@core/timeline/timebase';
 import {
+  evaluateAudioFadeCurve,
   evaluateChannel,
+  formatGainDb,
+  getAudioEasingPresets,
   getKeyframeNeighbors,
   moveKeyframe,
   sampleCubicBezierSpeed,
@@ -46,6 +52,7 @@ import {
   upsertKeyframe,
 } from '@core/timeline/keyframes';
 import {
+  evaluateAudioClipGainAtTick,
   evaluateVideoFrameAtTick,
   isLayerAnimatedInVideo,
   photoTransformToVideoTransform,
@@ -662,6 +669,120 @@ describe('Phase 2: Pure Timeline, Keyframes & Track Core', () => {
       const clearedClip = d.timeline!.videoClips.find((c) => c.id === clip.id)!;
       expect(clearedClip.adjustmentMaskKeyframes).toBeUndefined();
       expect(isLayerAnimatedInVideo(d, targetLayer.id)).toBe(false);
+    });
+  });
+
+  describe('5. Audio Fade Curves, Direction-Aware Audio Presets, Timecode Extensions & Easing Preservation', () => {
+    it('evaluates all 6 AudioFadeCurve shapes monotonically with exact constant-power & fade-out ease symmetry', () => {
+      const curves: AudioFadeCurve[] = [
+        'linear',
+        'constant-power',
+        'exponential',
+        's-curve',
+        'ease-in',
+        'ease-out',
+      ];
+      for (const curve of curves) {
+        expect(evaluateAudioFadeCurve(0, 'in', curve)).toBeCloseTo(0, 6);
+        expect(evaluateAudioFadeCurve(1, 'in', curve)).toBeCloseTo(1, 6);
+        expect(evaluateAudioFadeCurve(0, 'out', curve)).toBeCloseTo(1, 6);
+        expect(evaluateAudioFadeCurve(1, 'out', curve)).toBeCloseTo(0, 6);
+
+        let prevIn = -1;
+        let prevOut = 2;
+        for (let i = 0; i <= 20; i++) {
+          const p = i / 20;
+          const vIn = evaluateAudioFadeCurve(p, 'in', curve);
+          const vOut = evaluateAudioFadeCurve(p, 'out', curve);
+          expect(vIn).toBeGreaterThanOrEqual(prevIn - 1e-9);
+          expect(vOut).toBeLessThanOrEqual(prevOut + 1e-9);
+          prevIn = vIn;
+          prevOut = vOut;
+        }
+      }
+
+      // Constant Power identity: sin^2(pi/2 * p) + cos^2(pi/2 * p) === 1 everywhere
+      for (let i = 0; i <= 10; i++) {
+        const p = i / 10;
+        const gIn = evaluateAudioFadeCurve(p, 'in', 'constant-power');
+        const gOut = evaluateAudioFadeCurve(p, 'out', 'constant-power');
+        expect(gIn * gIn + gOut * gOut).toBeCloseTo(1.0, 6);
+      }
+
+      // Time-axis symmetry on Fade Out: Ease In starts slow (> 0.5 at mid), Ease Out starts fast (< 0.5 at mid)
+      expect(evaluateAudioFadeCurve(0.5, 'out', 'ease-in')).toBeGreaterThan(0.6);
+      expect(evaluateAudioFadeCurve(0.5, 'out', 'ease-out')).toBeLessThan(0.4);
+      expect(evaluateAudioFadeCurve(0.5, 'in', 's-curve')).toBeCloseTo(0.5, 6);
+      expect(evaluateAudioFadeCurve(0.5, 'out', 's-curve')).toBeCloseTo(0.5, 6);
+    });
+
+    it('fits direction-aware Audio Bezier presets accurately to Constant Power and Exponential dB curves', () => {
+      const risingPow = getAudioEasingPresets('rising').find((p) => p.id === 'constant-power')!;
+      const fallingPow = getAudioEasingPresets('falling').find((p) => p.id === 'constant-power')!;
+      const risingExp = getAudioEasingPresets('rising').find((p) => p.id === 'exponential')!;
+      const fallingExp = getAudioEasingPresets('falling').find((p) => p.id === 'exponential')!;
+
+      const expDenom = Math.exp(4) - 1;
+      for (const u of [0.25, 0.5, 0.75]) {
+        expect(solveCubicBezier(u, risingPow.bezier!)).toBeCloseTo(Math.sin((Math.PI / 2) * u), 2);
+        expect(1 - solveCubicBezier(u, fallingPow.bezier!)).toBeCloseTo(
+          Math.cos((Math.PI / 2) * u),
+          2
+        );
+        expect(
+          Math.abs(solveCubicBezier(u, risingExp.bezier!) - (Math.exp(4 * u) - 1) / expDenom)
+        ).toBeLessThan(0.02);
+        expect(
+          Math.abs(
+            1 - solveCubicBezier(u, fallingExp.bezier!) - (Math.exp(4 * (1 - u)) - 1) / expDenom
+          )
+        ).toBeLessThan(0.02);
+      }
+
+      expect(formatGainDb(0)).toBe('-∞ dB');
+      expect(formatGainDb(1)).toBe('0.0 dB');
+      expect(formatGainDb(0.5)).toBe('-6.0 dB');
+      expect(formatGainDb(2)).toBe('+6.0 dB');
+    });
+
+    it('parses MM:SS, unit suffixes, and 4-hour timecodes and preserves audio keyframe easing on gain edits', () => {
+      expect(parseTimecode('05:30', 30)).toBe(330 * TICKS_PER_SECOND);
+      expect(parseTimecode('01:30.5', 30)).toBe(Math.round(90.5 * TICKS_PER_SECOND));
+      expect(parseTimecode('15m', 30)).toBe(900 * TICKS_PER_SECOND);
+      expect(parseTimecode('1h30m', 30)).toBe(5400 * TICKS_PER_SECOND);
+      expect(parseTimecode(`${MAX_SEQUENCE_DURATION_SECONDS}`, 30)).toBe(
+        MAX_SEQUENCE_DURATION_SECONDS * TICKS_PER_SECOND
+      );
+      expect(formatTimecode(MAX_SEQUENCE_DURATION_SECONDS * TICKS_PER_SECOND, 30)).toBe(
+        '04:00:00:00'
+      );
+
+      // Updating gain at an existing audio keyframe tick must NOT wipe out its cubic-bezier easing
+      const doc = buildFixtureDoc();
+      const aClip = doc.timeline!.audioClips[0];
+      let d = createSetAudioVolumeKeyframeCommand(doc, aClip.id, 600, 0.2, undefined, {
+        easing: 'cubic-bezier',
+        bezier: [0.35, 0.55, 0.65, 1.0],
+      }).execute(doc);
+      d = createSetAudioVolumeKeyframeCommand(d, aClip.id, 600, 0.85).execute(d);
+
+      const updatedKf = d.timeline!.audioClips.find((c) => c.id === aClip.id)!.keyframes.volume![0];
+      expect(updatedKf.value).toBeCloseTo(0.85, 6);
+      expect(updatedKf.easing).toBe('cubic-bezier');
+      expect(updatedKf.bezier).toEqual([0.35, 0.55, 0.65, 1.0]);
+
+      // Verify curved fade integration in evaluateAudioClipGainAtTick
+      const curvedClip = {
+        ...aClip,
+        inTick: 0,
+        outTick: 2400,
+        gain: 1.0,
+        fadeInTicks: 1200,
+        fadeInCurve: 'constant-power' as const,
+        fadeOutTicks: 0,
+        keyframes: {},
+      };
+      expect(evaluateAudioClipGainAtTick(curvedClip, 600)).toBeCloseTo(Math.SQRT1_2, 4);
     });
   });
 });

@@ -320,6 +320,14 @@ export interface VideoClip {
   transitionOut?: ClipTransition;
 }
 
+export type AudioFadeCurve =
+  | 'linear'
+  | 'constant-power'
+  | 'exponential'
+  | 's-curve'
+  | 'ease-in'
+  | 'ease-out';
+
 export interface AudioClip {
   id: string;
   trackId: string;
@@ -334,6 +342,10 @@ export interface AudioClip {
   gain: number;
   fadeInTicks: number;
   fadeOutTicks: number;
+  /** Perceptual / easing curve applied to fade-in ramp (defaults to 'linear'). */
+  fadeInCurve?: AudioFadeCurve;
+  /** Perceptual / easing curve applied to fade-out ramp (defaults to 'linear'). */
+  fadeOutCurve?: AudioFadeCurve;
   keyframes: Partial<Record<AudioAnimatableChannel, Keyframe[]>>;
 }
 

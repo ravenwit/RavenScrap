@@ -5,6 +5,7 @@ import { CanvasWorkspace } from '@ui/canvas/CanvasWorkspace';
 import { InspectorPanel } from '@ui/panels/InspectorPanel';
 import { LayersPanel } from '@ui/panels/LayersPanel';
 import { ExportModal } from '@ui/modals/ExportModal';
+import { ShortcutsHelpModal } from '@ui/modals/ShortcutsHelpModal';
 import { TimelinePanel } from '@ui/timeline/TimelinePanel';
 import {
   isCuttingToolId,
@@ -12,10 +13,31 @@ import {
   useEditorStore,
 } from '@ui/store/useEditorStore';
 
+function getInitialLayoutForViewport(): {
+  leftOpen: boolean;
+  rightOpen: boolean;
+  inspectorWidth: number;
+} {
+  if (typeof window === 'undefined') {
+    return { leftOpen: true, rightOpen: true, inspectorWidth: 340 };
+  }
+  const w = window.innerWidth;
+  if (w < 960) {
+    // iPad portrait & split-view: maximize canvas & timeline on launch
+    return { leftOpen: false, rightOpen: false, inspectorWidth: Math.min(340, Math.max(280, w - 48)) };
+  }
+  if (w < 1200) {
+    // iPad landscape (1024-1194px): collapse left sidebar and compact inspector so center stage gets >700px
+    return { leftOpen: false, rightOpen: true, inspectorWidth: 308 };
+  }
+  return { leftOpen: true, rightOpen: true, inspectorWidth: 340 };
+}
+
 export const EditorShell: React.FC = () => {
-  const [isLeftOpen, setIsLeftOpen] = useState(true);
-  const [isRightOpen, setIsRightOpen] = useState(true);
-  const [inspectorWidth, setInspectorWidth] = useState(340);
+  const initialLayout = useRef(getInitialLayoutForViewport());
+  const [isLeftOpen, setIsLeftOpen] = useState(initialLayout.current.leftOpen);
+  const [isRightOpen, setIsRightOpen] = useState(initialLayout.current.rightOpen);
+  const [inspectorWidth, setInspectorWidth] = useState(initialLayout.current.inspectorWidth);
   const resizingRef = useRef(false);
 
   const initWorkspace = useEditorStore((s) => s.initWorkspace);
@@ -24,11 +46,27 @@ export const EditorShell: React.FC = () => {
 
   useEffect(() => {
     initWorkspace();
-    // On narrow tablet screens (< 960px), start with sidebars collapsed so canvas fills view
-    if (typeof window !== 'undefined' && window.innerWidth < 960) {
-      setIsLeftOpen(false);
-    }
   }, [initWorkspace]);
+
+  const handleToggleLeft = () => {
+    setIsLeftOpen((prev) => {
+      const next = !prev;
+      if (next && typeof window !== 'undefined' && window.innerWidth < 960) {
+        setIsRightOpen(false);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleRight = () => {
+    setIsRightOpen((prev) => {
+      const next = !prev;
+      if (next && typeof window !== 'undefined' && window.innerWidth < 960) {
+        setIsLeftOpen(false);
+      }
+      return next;
+    });
+  };
 
   // Global Studio Keyboard Shortcuts (Photo + Video Premiere shortcuts)
   useEffect(() => {
@@ -41,11 +79,28 @@ export const EditorShell: React.FC = () => {
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
+        if (e.key === 'Escape' && useEditorStore.getState().isShortcutsHelpOpen) {
+          e.preventDefault();
+          useEditorStore.getState().setShortcutsHelpOpen(false);
+        }
         return;
       }
 
       const state = useEditorStore.getState();
       const isMod = e.metaKey || e.ctrlKey;
+
+      // Toggle Adobe-style Keyboard Shortcuts Help Guide (? or F1)
+      if ((!isMod && !e.altKey && e.key === '?') || e.key === 'F1') {
+        e.preventDefault();
+        state.toggleShortcutsHelp();
+        return;
+      }
+
+      if (e.key === 'Escape' && state.isShortcutsHelpOpen) {
+        e.preventDefault();
+        state.setShortcutsHelpOpen(false);
+        return;
+      }
 
       // Figma-style Cmd/Ctrl + \ toggles sidebars for distraction-free canvas
       if (isMod && e.key === '\\') {
@@ -77,6 +132,72 @@ export const EditorShell: React.FC = () => {
 
       // Premiere Video Mode shortcuts
       if (state.workspaceMode === 'video') {
+        const isPlusCode = e.code === 'Equal' || e.code === 'NumpadAdd';
+        const isMinusCode = e.code === 'Minus' || e.code === 'NumpadSubtract';
+
+        // Horizontal Timeline Zoom (= / - / \ / Shift+Z)
+        if (
+          !isMod &&
+          !e.altKey &&
+          ((isPlusCode && !e.shiftKey) || (e.key === '+' && !e.shiftKey))
+        ) {
+          e.preventDefault();
+          state.zoomTimelineByFactor(1.35);
+          return;
+        }
+        if (!isMod && !e.altKey && isMinusCode && !e.shiftKey) {
+          e.preventDefault();
+          state.zoomTimelineByFactor(1 / 1.35);
+          return;
+        }
+        if (
+          !isMod &&
+          !e.altKey &&
+          ((!e.shiftKey && (e.code === 'Backslash' || e.key === '\\')) ||
+            (e.shiftKey && e.key.toUpperCase() === 'Z'))
+        ) {
+          e.preventDefault();
+          state.toggleFitTimelineToSequence();
+          return;
+        }
+
+        // Vertical Track Height Zoom (Premiere Pro defaults: Shift+=/- All, Cmd/Ctrl+=/- Video, Alt/Opt+=/- Audio, Shift+0 Reset)
+        if (!isMod && !e.altKey && e.shiftKey && isPlusCode) {
+          e.preventDefault();
+          state.adjustTimelineTrackHeight('all', 14);
+          return;
+        }
+        if (!isMod && !e.altKey && e.shiftKey && isMinusCode) {
+          e.preventDefault();
+          state.adjustTimelineTrackHeight('all', -14);
+          return;
+        }
+        if (isMod && !e.altKey && !e.shiftKey && isPlusCode) {
+          e.preventDefault();
+          state.adjustTimelineTrackHeight('video', 14);
+          return;
+        }
+        if (isMod && !e.altKey && !e.shiftKey && isMinusCode) {
+          e.preventDefault();
+          state.adjustTimelineTrackHeight('video', -14);
+          return;
+        }
+        if (e.altKey && !isMod && !e.shiftKey && isPlusCode) {
+          e.preventDefault();
+          state.adjustTimelineTrackHeight('audio', 14);
+          return;
+        }
+        if (e.altKey && !isMod && !e.shiftKey && isMinusCode) {
+          e.preventDefault();
+          state.adjustTimelineTrackHeight('audio', -14);
+          return;
+        }
+        if (!isMod && !e.altKey && e.shiftKey && e.code === 'Digit0') {
+          e.preventDefault();
+          state.resetTimelineTrackHeights();
+          return;
+        }
+
         if (isMod && e.key.toLowerCase() === 'k') {
           e.preventDefault();
           state.razorSplitAtPlayhead();
@@ -238,28 +359,42 @@ export const EditorShell: React.FC = () => {
     resizingRef.current = true;
     const onMove = (ev: PointerEvent) => {
       if (!resizingRef.current) return;
+      const maxW = Math.min(480, Math.max(296, window.innerWidth - 48));
       const desired = window.innerWidth - ev.clientX;
-      setInspectorWidth(Math.min(480, Math.max(296, desired)));
+      setInspectorWidth(Math.min(maxW, Math.max(296, desired)));
     };
     const onUp = () => {
       resizingRef.current = false;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   return (
-    <div className="studio-shell">
+    <div className={`studio-shell mode-${workspaceMode}`}>
       <TopBar
         isLeftOpen={isLeftOpen}
         isRightOpen={isRightOpen}
-        onToggleLeft={() => setIsLeftOpen((o) => !o)}
-        onToggleRight={() => setIsRightOpen((o) => !o)}
+        onToggleLeft={handleToggleLeft}
+        onToggleRight={handleToggleRight}
       />
 
       <div className="studio-body">
+        {(isLeftOpen || isRightOpen) && (
+          <div
+            className="sidebar-overlay-backdrop"
+            aria-hidden="true"
+            onClick={() => {
+              setIsLeftOpen(false);
+              setIsRightOpen(false);
+            }}
+          />
+        )}
+
         {/* Figma Left Sidebar: Full-Height Layers & Scraps */}
         {isLeftOpen && (
           <aside className="left-sidebar">
@@ -290,6 +425,7 @@ export const EditorShell: React.FC = () => {
       </div>
 
       <ExportModal />
+      <ShortcutsHelpModal />
 
       {toasts.length > 0 && (
         <div className="toast-stack">
