@@ -4,6 +4,8 @@ A local-first, offline-ready **Tactile Photo Collage & Premiere-Style Video Moti
 
 **Live App (GitHub Pages):** [https://ravenwit.github.io/RavenScrap/](https://ravenwit.github.io/RavenScrap/)
 
+> **Vibe-Coded Project:** Built with **Gemini Neon XHigh** and **Carbon**.
+
 ---
 
 ## Quick Start
