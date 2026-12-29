@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultColorAdjustments } from '@core/document/types';
-import { processDevelopBuffer } from '@core/imaging/developKernel';
+import {
+  computeAutoEnhanceAdjustments,
+  processDevelopBuffer,
+} from '@core/imaging/developKernel';
 
 function makeSolidImage(w: number, h: number, r: number, g: number, b: number): Uint8ClampedArray {
   const arr = new Uint8ClampedArray(w * h * 4);
@@ -127,5 +130,36 @@ describe('Lightroom-Grade Develop Kernel & Masked Local Blending', () => {
     // Pixel 1 (alpha 128) is halfway (~150)
     expect(img[4]).toBeGreaterThan(142);
     expect(img[4]).toBeLessThan(158);
+  });
+
+  it('computes bounded, adaptive Auto Enhance tone adjustments for dark, bright, and transparent images', () => {
+    // Fully transparent buffer produces zero adjustments
+    const empty = new Uint8ClampedArray(16);
+    expect(computeAutoEnhanceAdjustments(empty)).toEqual({
+      exposure: 0,
+      contrast: 0,
+      highlights: 0,
+      shadows: 0,
+      whites: 0,
+      blacks: 0,
+      vibrance: 0,
+    });
+
+    // Underexposed dark image lifts exposure & shadows without extreme clipping
+    const darkImg = makeSolidImage(4, 4, 32, 34, 38);
+    const darkPatch = computeAutoEnhanceAdjustments(darkImg);
+    expect(darkPatch.exposure).toBeGreaterThan(0.3);
+    expect(darkPatch.exposure).toBeLessThanOrEqual(0.85);
+    expect(darkPatch.shadows).toBeGreaterThan(0);
+    expect(darkPatch.whites).toBeGreaterThan(0);
+    expect(darkPatch.vibrance).toBeGreaterThan(0);
+
+    // Overexposed bright image lowers exposure and recovers highlights
+    const brightImg = makeSolidImage(4, 4, 245, 242, 240);
+    const brightPatch = computeAutoEnhanceAdjustments(brightImg);
+    expect(brightPatch.exposure).toBeLessThan(-0.3);
+    expect(brightPatch.exposure).toBeGreaterThanOrEqual(-0.85);
+    expect(brightPatch.highlights).toBeLessThan(0);
+    expect(brightPatch.blacks).toBeLessThan(0);
   });
 });

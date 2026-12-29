@@ -182,7 +182,11 @@ export async function probeVideoExportCapabilities(
   let webmAudioSupported = false;
 
   if (webCodecsAvailable) {
-    for (const h264 of ['avc1.640028', 'avc1.4d002a', 'avc1.42001f']) {
+    const h264Candidates =
+      w * h > 2_100_000
+        ? ['avc1.640033', 'avc1.4d0033', 'avc1.640028', 'avc1.42001f']
+        : ['avc1.640028', 'avc1.4d002a', 'avc1.42001f'];
+    for (const h264 of h264Candidates) {
       try {
         const res = await VideoEncoder.isConfigSupported({
           codec: h264,

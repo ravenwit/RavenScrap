@@ -68,10 +68,12 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
   },
   {
     id: 'photo-tools',
-    title: 'Photo Studio, Cutting & Masking',
+    title: 'Photo Studio, Cropping, Cutting & Masking',
     category: 'photo',
     items: [
       { keys: ['V'], action: 'Select & Transform Tool' },
+      { keys: ['K'], action: 'Crop & Straighten Tool', detail: 'Enter to Apply · Esc to Cancel · Arrows pan crop box' },
+      { keys: ['←', '→', '↑', '↓'], action: 'Nudge Selected Piece (1px)', detail: 'Shift + Arrows for 10px · Alt + Arrows in Video Mode' },
       { keys: ['C'], action: 'Cut Group (Rip / Freehand / Shape)', detail: 'Press again or Shift+C to cycle' },
       { keys: ['R', 'L', 'S'], action: 'Direct Cut Tools', detail: 'Rip Line / Freehand Lasso / Shape Cut' },
       { keys: ['M'], action: 'Mask Group (Brush / Gradient / Wand)', detail: 'Press again or Shift+M to cycle' },

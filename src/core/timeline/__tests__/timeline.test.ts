@@ -23,6 +23,7 @@ import {
   createSetAdjustmentMaskChannelCommand,
   createSetAudioVolumeKeyframeCommand,
   createSetVideoChannelValueCommand,
+  createSyncAllClipsFromPhotoCommand,
   createSyncClipFromPhotoCommand,
   createToggleAdjustmentMaskStopwatchCommand,
   createTrimClipCommand,
@@ -52,6 +53,7 @@ import {
   upsertKeyframe,
 } from '@core/timeline/keyframes';
 import {
+  computePhotoToVideoScale,
   evaluateAudioClipGainAtTick,
   evaluateVideoFrameAtTick,
   isLayerAnimatedInVideo,
@@ -361,12 +363,19 @@ describe('Phase 2: Pure Timeline, Keyframes & Track Core', () => {
   });
 
   describe('4. Photo <-> Video Coordinate Bijection, Solo/Mute, Transitions & Rip Inheritance', () => {
-    it('round-trips Photo <-> Video center-anchored bijection with exact precision', () => {
+    it('round-trips Photo <-> Video proportional bijection across contain/cover/native modes with exact similarity invariance', () => {
       const doc = buildFixtureDoc();
+      // Default timeline matches Photo Artboard 1:1 (1920x1440, matchCanvasDimensions = true)
+      expect(doc.timeline!.width).toBe(doc.canvas.width);
+      expect(doc.timeline!.height).toBe(doc.canvas.height);
+      expect(doc.timeline!.matchCanvasDimensions).toBe(true);
+      expect(doc.timeline!.photoFitMode).toBe('contain');
+      expect(computePhotoToVideoScale(1920, 1440, 1920, 1440, 'contain')).toBe(1);
+
       // Photo 1920x1440 (center 960, 720) -> Video 1080x1920 (center 540, 960)
       const photoT = {
-        x: 960,
-        y: 720,
+        x: 1360, // +400px right of Photo center
+        y: 520, // -200px above Photo center
         anchorX: 400,
         anchorY: 300,
         scaleX: 0.8,
@@ -375,16 +384,43 @@ describe('Phase 2: Pure Timeline, Keyframes & Track Core', () => {
         flipX: false,
         flipY: false,
       };
-      const videoT = photoTransformToVideoTransform(photoT, 1920, 1440, 1080, 1920);
-      expect(videoT.x).toBe(540);
-      expect(videoT.y).toBe(960);
+      const modes = ['contain', 'cover', 'native'] as const;
+      const expectedScales = {
+        contain: 1080 / 1920, // 0.5625
+        cover: 1920 / 1440, // 4/3
+        native: 1,
+      };
 
-      const roundTrip = videoTransformToPhotoTransform(videoT, 1920, 1440, 1080, 1920);
-      expect(roundTrip).toEqual(photoT);
+      for (const mode of modes) {
+        const s = computePhotoToVideoScale(1920, 1440, 1080, 1920, mode);
+        expect(s).toBeCloseTo(expectedScales[mode], 10);
 
-      // Verify Push to Photo and Sync from Photo commands
+        const videoT = photoTransformToVideoTransform(photoT, 1920, 1440, 1080, 1920, mode);
+        expect(videoT.x).toBeCloseTo(540 + 400 * s, 9);
+        expect(videoT.y).toBeCloseTo(960 - 200 * s, 9);
+        expect(videoT.scaleX).toBeCloseTo(0.8 * s, 9);
+        expect(videoT.scaleY).toBeCloseTo(0.8 * s, 9);
+
+        // Similarity invariance on an arbitrary off-anchor source vertex p = [650, 120]
+        const pPhoto = sourceToCanvas([650, 120], photoT);
+        const pVideo = sourceToCanvas([650, 120], videoT);
+        expect(pVideo[0]).toBeCloseTo(540 + (pPhoto[0] - 960) * s, 9);
+        expect(pVideo[1]).toBeCloseTo(960 + (pPhoto[1] - 720) * s, 9);
+
+        // Exact round-trip inverse
+        const roundTrip = videoTransformToPhotoTransform(videoT, 1920, 1440, 1080, 1920, mode);
+        expect(roundTrip.x).toBeCloseTo(photoT.x, 9);
+        expect(roundTrip.y).toBeCloseTo(photoT.y, 9);
+        expect(roundTrip.scaleX).toBeCloseTo(photoT.scaleX, 9);
+        expect(roundTrip.scaleY).toBeCloseTo(photoT.scaleY, 9);
+        expect(roundTrip.rotation).toBe(photoT.rotation);
+      }
+
+      // Verify Push to Photo and Sync from Photo commands honor photoFitMode
+      doc.timeline!.matchCanvasDimensions = false;
       doc.timeline!.width = 1080;
       doc.timeline!.height = 1920;
+      doc.timeline!.photoFitMode = 'contain'; // s = 0.5625
       const clip = doc.timeline!.videoClips[0];
       const moveCmd = createSetVideoChannelValueCommand(doc, {
         clipId: clip.id,
@@ -397,12 +433,24 @@ describe('Phase 2: Pure Timeline, Keyframes & Track Core', () => {
 
       const pushCmd = createPushClipToPhotoCommand(movedDoc, clip.id, 0);
       const pushedDoc = pushCmd.execute(movedDoc);
-      // Should land +100px right of Photo center (960 + 100 = 1060)
-      expect(pushedDoc.layers[0].transform.x).toBeCloseTo(1060, 6);
+      // In 'contain' mode (s = 9/16), +100px in Video = +100 / 0.5625 = +177.777...px in Photo
+      expect(pushedDoc.layers[0].transform.x).toBeCloseTo(960 + 100 / (1080 / 1920), 6);
+
+      // In 'native' mode (s = 1), +100px in Video maps 1:1 to +100px in Photo (1060)
+      const nativeDoc: ProjectDocument = {
+        ...movedDoc,
+        timeline: { ...movedDoc.timeline!, photoFitMode: 'native' },
+      };
+      const pushedNative = createPushClipToPhotoCommand(nativeDoc, clip.id, 0).execute(nativeDoc);
+      expect(pushedNative.layers[0].transform.x).toBeCloseTo(1060, 6);
 
       const syncCmd = createSyncClipFromPhotoCommand(pushedDoc, clip.id);
       const syncedDoc = syncCmd.execute(pushedDoc);
       expect(syncedDoc.timeline!.videoClips[0].syncTransformWithPhoto).toBe(true);
+
+      // Bulk Sync All Clips command re-syncs all detached clips and restores cleanly on undo
+      const bulkSynced = createSyncAllClipsFromPhotoCommand(movedDoc).execute(movedDoc);
+      expect(bulkSynced.timeline!.videoClips.every((c) => c.syncTransformWithPhoto)).toBe(true);
     });
 
     it('evaluates track visibility, solo, mute, fade ramps, transitions, and stop-motion posterize', () => {

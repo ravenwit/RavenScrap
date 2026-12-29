@@ -130,6 +130,57 @@ export const EditorShell: React.FC = () => {
         return;
       }
 
+      // Interactive Crop & Straighten keyboard accessibility (Enter apply, Esc cancel, Arrows pan crop box)
+      if (state.activeCropSession) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          state.commitCropSession();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          state.cancelCropSession();
+          return;
+        }
+        if (
+          !isMod &&
+          (e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown')
+        ) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+          const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+          state.updateCropSessionRect({
+            ...state.activeCropSession.rect,
+            x: state.activeCropSession.rect.x + dx,
+            y: state.activeCropSession.rect.y + dy,
+          });
+          return;
+        }
+      }
+
+      // Precision keyboard Arrow Nudging (Photo Mode: Arrows / Shift+Arrows; Video Mode: Alt+Arrows / Shift+Alt+Arrows)
+      if (
+        !isMod &&
+        state.selectedLayerIds.length > 0 &&
+        (e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown') &&
+        ((state.workspaceMode === 'photo' && !e.altKey) ||
+          (state.workspaceMode === 'video' && e.altKey))
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        state.nudgeSelectedLayers(dx, dy);
+        return;
+      }
+
       // Premiere Video Mode shortcuts
       if (state.workspaceMode === 'video') {
         const isPlusCode = e.code === 'Equal' || e.code === 'NumpadAdd';
@@ -258,7 +309,7 @@ export const EditorShell: React.FC = () => {
       }
 
       if (e.key === 'Backspace' || e.key === 'Delete') {
-        if (state.selectedLayerIds.length > 0) {
+        if (state.selectedLayerIds.length > 0 && !state.activeCropSession) {
           e.preventDefault();
           state.deleteSelectedLayers();
         }
@@ -428,7 +479,7 @@ export const EditorShell: React.FC = () => {
       <ShortcutsHelpModal />
 
       {toasts.length > 0 && (
-        <div className="toast-stack">
+        <div className="toast-stack" role="status" aria-live="polite" aria-atomic="false">
           {toasts.map((t) => (
             <div key={t.id} className={`toast-pill ${t.tone}`}>
               {t.message}

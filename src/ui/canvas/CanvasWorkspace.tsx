@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   Check,
   Copy,
+  Crop,
   Dices,
   Eraser,
   Eye,
@@ -13,12 +14,15 @@ import {
   Link2,
   MousePointer2,
   Paintbrush,
+  RotateCcw,
+  RotateCw,
   Scissors,
   Sliders,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
+import { CROP_ASPECT_PRESETS } from '@core/geometry/crop';
 import { getToolsInGroup, toolRegistry } from '@core/registries/registry';
 import { evaluateVideoFrameAtTick } from '@core/timeline/evaluator';
 import { renderViewportFrame } from '@engine/renderer/compositor';
@@ -74,6 +78,8 @@ export const CanvasWorkspace: React.FC = () => {
   const activeCutoutStampSession = useEditorStore(
     (s) => s.activeCutoutStampSession
   );
+  const activeCropSession = useEditorStore((s) => s.activeCropSession);
+  const compareOriginalLayerId = useEditorStore((s) => s.compareOriginalLayerId);
   const wandFeedback = useEditorStore((s) => s.wandFeedback);
   const brushRenderTick = useEditorStore((s) => s.brushRenderTick);
   const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
@@ -103,6 +109,7 @@ export const CanvasWorkspace: React.FC = () => {
   const executeQueuedMultiRip = useEditorStore((s) => s.executeQueuedMultiRip);
   const clearQueuedMultiRip = useEditorStore((s) => s.clearQueuedMultiRip);
   const flipSelectedLayers = useEditorStore((s) => s.flipSelectedLayers);
+  const rotateSelectedLayers90 = useEditorStore((s) => s.rotateSelectedLayers90);
   const duplicateSelectedLayer = useEditorStore((s) => s.duplicateSelectedLayer);
   const deleteSelectedLayers = useEditorStore((s) => s.deleteSelectedLayers);
   const rerollLayerEdgeSeed = useEditorStore((s) => s.rerollLayerEdgeSeed);
@@ -115,6 +122,13 @@ export const CanvasWorkspace: React.FC = () => {
   const clearActiveCutoutStampSession = useEditorStore(
     (s) => s.clearActiveCutoutStampSession
   );
+  const beginCropSession = useEditorStore((s) => s.beginCropSession);
+  const setCropAspectPreset = useEditorStore((s) => s.setCropAspectPreset);
+  const setCropStraightenDeg = useEditorStore((s) => s.setCropStraightenDeg);
+  const setCropUseCleanEdge = useEditorStore((s) => s.setCropUseCleanEdge);
+  const commitCropSession = useEditorStore((s) => s.commitCropSession);
+  const cancelCropSession = useEditorStore((s) => s.cancelCropSession);
+  const resetLayerCrop = useEditorStore((s) => s.resetLayerCrop);
 
   const evaluatedVideoFrame = useMemo(
     () => (workspaceMode === 'video' ? evaluateVideoFrameAtTick(doc, playheadTick) : null),
@@ -254,7 +268,29 @@ export const CanvasWorkspace: React.FC = () => {
                 stampTransform: activeCutoutStampSession.stampTransform,
               }
             : null,
+        activeCropGizmo: activeCropSession
+          ? (() => {
+              const cropLayer = doc.layers.find((l) => l.id === activeCropSession.layerId);
+              if (!cropLayer) return null;
+              return {
+                layerId: activeCropSession.layerId,
+                assetId: cropLayer.assetId,
+                assetWidth: activeCropSession.assetWidth,
+                assetHeight: activeCropSession.assetHeight,
+                liveTransform: {
+                  ...activeCropSession.referenceTransform,
+                  rotation:
+                    activeCropSession.referenceTransform.rotation +
+                    (activeCropSession.straightenDeg * Math.PI) / 180,
+                },
+                rect: activeCropSession.rect,
+                straightenDeg: activeCropSession.straightenDeg,
+                activeHandle: activeCropSession.activeHandle,
+              };
+            })()
+          : null,
         wandFeedback,
+        compareOriginalLayerId,
         workspaceMode,
         evaluatedVideoFrame,
         videoPool: store.videoPool,
@@ -273,6 +309,8 @@ export const CanvasWorkspace: React.FC = () => {
     liveBrushSession,
     activeGradientSession,
     activeCutoutStampSession,
+    activeCropSession,
+    compareOriginalLayerId,
     wandFeedback,
     brushRenderTick,
     showMaskOverlay,
@@ -298,6 +336,7 @@ export const CanvasWorkspace: React.FC = () => {
   const cutGroupTools = useMemo(() => getToolsInGroup('cut'), []);
   const maskGroupTools = useMemo(() => getToolsInGroup('mask'), []);
 
+  const isCropActive = activeToolId === 'photo-crop' && Boolean(activeCropSession);
   const isCutGroupActive = isCuttingToolId(activeToolId);
   const isMaskGroupActive = isMaskingToolId(activeToolId);
   const isBrushActive = activeToolId === 'mask-brush';
@@ -318,7 +357,8 @@ export const CanvasWorkspace: React.FC = () => {
     activeToolId === 'select-transform' &&
     primarySelectedId !== null &&
     doc.layers.length > 0;
-  const showContextHud = isCutGroupActive || isMaskGroupActive || showSelectHud;
+  const showContextHud =
+    isCropActive || isCutGroupActive || isMaskGroupActive || showSelectHud;
   const isProjectEmpty =
     doc.layers.length === 0 && (doc.timeline?.audioClips.length ?? 0) === 0;
 
@@ -438,14 +478,117 @@ export const CanvasWorkspace: React.FC = () => {
         {showContextHud && (
           <div
             className={`floating-context-bar ${
-              isCutGroupActive
-                ? 'hud-cut'
-                : isMaskGroupActive
-                  ? 'hud-mask'
-                  : ''
+              isCropActive
+                ? 'hud-crop'
+                : isCutGroupActive
+                  ? 'hud-cut'
+                  : isMaskGroupActive
+                    ? 'hud-mask'
+                    : ''
             }`}
+            role="toolbar"
+            aria-label={
+              isCropActive
+                ? 'Crop and Straighten controls'
+                : isCutGroupActive
+                  ? 'Cut tool options'
+                  : isMaskGroupActive
+                    ? 'Mask tool options'
+                    : 'Selected piece quick actions'
+            }
           >
-            {isCutGroupActive ? (
+            {isCropActive && activeCropSession ? (
+              <>
+                <div
+                  className="crop-aspect-pills"
+                  role="group"
+                  aria-label="Crop aspect ratio presets"
+                >
+                  {CROP_ASPECT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`mini-chip ${
+                        activeCropSession.aspectPreset === preset.id ? 'active' : ''
+                      }`}
+                      aria-pressed={activeCropSession.aspectPreset === preset.id}
+                      onClick={() => setCropAspectPreset(preset.id)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <span className="hud-sep" />
+
+                <label
+                  className="crop-straighten-hud"
+                  title="Straighten Angle (-45° to +45°)"
+                >
+                  <span className="crop-straighten-tag">Angle</span>
+                  <input
+                    type="range"
+                    aria-label="Straighten photo angle in degrees"
+                    min={-45}
+                    max={45}
+                    step={0.5}
+                    value={activeCropSession.straightenDeg}
+                    onChange={(e) => setCropStraightenDeg(Number(e.target.value))}
+                  />
+                  <button
+                    type="button"
+                    className="crop-straighten-val"
+                    title="Click to reset straighten angle to 0°"
+                    onClick={() => setCropStraightenDeg(0)}
+                  >
+                    {activeCropSession.straightenDeg > 0 ? '+' : ''}
+                    {activeCropSession.straightenDeg.toFixed(1)}°
+                  </button>
+                </label>
+
+                <span className="hud-sep" />
+
+                <button
+                  type="button"
+                  className={`mini-chip ${activeCropSession.useCleanEdge ? 'active' : ''}`}
+                  aria-pressed={activeCropSession.useCleanEdge}
+                  title="Switch to clean rectangular photo edge on apply"
+                  onClick={() => setCropUseCleanEdge(!activeCropSession.useCleanEdge)}
+                >
+                  Clean Edge
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Reset crop box to full original photo"
+                  onClick={() => resetLayerCrop(activeCropSession.layerId)}
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span>Reset</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Cancel Crop (Esc)"
+                  onClick={cancelCropSession}
+                >
+                  <X size={12} aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  title="Apply Crop (Enter)"
+                  onClick={commitCropSession}
+                >
+                  <Check size={12} aria-hidden="true" />
+                  <span>Apply</span>
+                </button>
+              </>
+            ) : isCutGroupActive ? (
               <>
                 <div
                   className="hud-subtool-seg seg-cut"
@@ -851,43 +994,75 @@ export const CanvasWorkspace: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-sm"
+                    title="Crop & Straighten Photo (K)"
+                    onClick={() => beginCropSession(primarySelectedId)}
+                  >
+                    <Crop size={13} aria-hidden="true" />
+                    <span>Crop</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label="Rotate 90 degrees counter-clockwise"
+                    title="Rotate 90° CCW"
+                    onClick={() => rotateSelectedLayers90('ccw')}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label="Rotate 90 degrees clockwise"
+                    title="Rotate 90° CW"
+                    onClick={() => rotateSelectedLayers90('cw')}
+                  >
+                    <RotateCw size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label="Flip Horizontal"
+                    title="Flip Horizontal"
+                    onClick={() => flipSelectedLayers('x')}
+                  >
+                    <FlipHorizontal2 size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label="Flip Vertical"
+                    title="Flip Vertical"
+                    onClick={() => flipSelectedLayers('y')}
+                  >
+                    <FlipVertical2 size={13} aria-hidden="true" />
+                  </button>
+                  <span className="hud-sep" />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
                     title="Re-roll organic tear pattern seed"
                     onClick={() => rerollLayerEdgeSeed(primarySelectedId)}
                   >
-                    <Dices size={13} />
+                    <Dices size={13} aria-hidden="true" />
                     <span>Re-roll Edge</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
-                    title="Flip Horizontal"
-                    onClick={() => flipSelectedLayers('x')}
-                  >
-                    <FlipHorizontal2 size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    title="Flip Vertical"
-                    onClick={() => flipSelectedLayers('y')}
-                  >
-                    <FlipVertical2 size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
+                    aria-label="Duplicate Piece"
                     title="Duplicate Piece (Cmd/Ctrl+D)"
                     onClick={duplicateSelectedLayer}
                   >
-                    <Copy size={13} />
+                    <Copy size={13} aria-hidden="true" />
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
+                    aria-label="Delete Piece"
                     title="Delete Piece (Backspace)"
                     onClick={deleteSelectedLayers}
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={13} aria-hidden="true" />
                   </button>
                 </>
               )

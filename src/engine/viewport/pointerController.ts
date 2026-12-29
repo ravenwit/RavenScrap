@@ -1,4 +1,10 @@
 import type { FragmentLayer, Point2D, Transform2D } from '@core/document/types';
+import {
+  resizeCropRectByHandle,
+  resolveCropAspectRatio,
+  type CropHandleId,
+  type CropRectSource,
+} from '@core/geometry/crop';
 import { buildPresetShapeLoop, type CutoutMode, type PresetShapeKind } from '@core/geometry/cutAndRip';
 import { canvasToSource, distance, pointInPolygon } from '@core/geometry/polygon';
 import {
@@ -18,6 +24,7 @@ import type {
 } from '@engine/mask/maskShapeEngine';
 import { evaluateVideoFrameAtTick } from '@core/timeline/evaluator';
 import {
+  hitTestCropHandles,
   hitTestGizmoHandles,
   hitTestLayers,
   hitTestVideoClips,
@@ -48,8 +55,21 @@ type InteractionMode =
       kind: 'move-layer';
       layerId: string;
       sessionKey: string;
+      startScreen: Point2D;
       startCanvas: Point2D;
       initialTransform: Transform2D;
+      isTouch: boolean;
+      hasMoved: boolean;
+    }
+  | {
+      kind: 'crop-handle';
+      handle: CropHandleId;
+      initialRect: CropRectSource;
+      startSrc: Point2D;
+      liveTransform: Transform2D;
+      assetWidth: number;
+      assetHeight: number;
+      aspectRatio: number | null;
     }
   | {
       kind: 'gizmo-handle';
@@ -570,6 +590,66 @@ export class WorkspacePointerController {
       return;
     }
 
+    if (toolId === 'photo-crop') {
+      const cropSess = state.activeCropSession;
+      if (cropSess) {
+        const liveTransform: Transform2D = {
+          ...cropSess.referenceTransform,
+          rotation:
+            cropSess.referenceTransform.rotation +
+            (cropSess.straightenDeg * Math.PI) / 180,
+        };
+        const hitHandle = hitTestCropHandles(
+          {
+            layerId: cropSess.layerId,
+            assetId: '',
+            assetWidth: cropSess.assetWidth,
+            assetHeight: cropSess.assetHeight,
+            liveTransform,
+            rect: cropSess.rect,
+            straightenDeg: cropSess.straightenDeg,
+            activeHandle: cropSess.activeHandle,
+          },
+          canvasPt,
+          state.camera.zoom,
+          isTouch
+        );
+        if (hitHandle) {
+          state.setCropActiveHandle(hitHandle);
+          this.mode = {
+            kind: 'crop-handle',
+            handle: hitHandle,
+            initialRect: { ...cropSess.rect },
+            startSrc: canvasToSource(canvasPt, liveTransform),
+            liveTransform,
+            assetWidth: cropSess.assetWidth,
+            assetHeight: cropSess.assetHeight,
+            aspectRatio: resolveCropAspectRatio(
+              cropSess.aspectPreset,
+              cropSess.assetWidth,
+              cropSess.assetHeight
+            ),
+          };
+          return;
+        }
+      }
+
+      // Clicking outside active crop box onto another photo switches crop target cleanly
+      const hitTarget =
+        isVideoMode && evalVideoFrame
+          ? hitTestVideoClips(evalVideoFrame, canvasPt, false)?.layer ?? null
+          : hitTestLayers(state.document, canvasPt, false);
+      if (hitTarget) {
+        if (cropSess && cropSess.layerId !== hitTarget.id) {
+          state.commitCropSession();
+        }
+        state.beginCropSession(hitTarget.id);
+      } else if (!cropSess) {
+        state.pushToast('Click on an unlocked photo or video piece to crop it', 'info');
+      }
+      return;
+    }
+
     if (toolId === 'select-transform') {
       if (state.selectedLayerIds.length === 1) {
         const selected = state.document.layers.find(
@@ -621,8 +701,11 @@ export class WorkspacePointerController {
             kind: 'move-layer',
             layerId: hitEv.layer.id,
             sessionKey: `vmove:${hitEv.clip.id}:${Date.now()}`,
+            startScreen: screenPt,
             startCanvas: canvasPt,
             initialTransform: { ...hitEv.transform },
+            isTouch,
+            hasMoved: false,
           };
         } else {
           state.selectLayers([]);
@@ -639,8 +722,11 @@ export class WorkspacePointerController {
           kind: 'move-layer',
           layerId: hit.id,
           sessionKey: `move:${hit.id}:${Date.now()}`,
+          startScreen: screenPt,
           startCanvas: canvasPt,
           initialTransform: { ...hit.transform },
+          isTouch,
+          hasMoved: false,
         };
       } else {
         state.selectLayers([]);
@@ -690,8 +776,52 @@ export class WorkspacePointerController {
     }
 
     const tracked = this.activePointers.get(e.pointerId);
-    if (!tracked) return;
+    if (!tracked) {
+      if (state.activeToolId === 'photo-crop' && state.activeCropSession) {
+        const cropSess = state.activeCropSession;
+        const liveTransform: Transform2D = {
+          ...cropSess.referenceTransform,
+          rotation:
+            cropSess.referenceTransform.rotation +
+            (cropSess.straightenDeg * Math.PI) / 180,
+        };
+        const hovered = hitTestCropHandles(
+          {
+            layerId: cropSess.layerId,
+            assetId: '',
+            assetWidth: cropSess.assetWidth,
+            assetHeight: cropSess.assetHeight,
+            liveTransform,
+            rect: cropSess.rect,
+            straightenDeg: cropSess.straightenDeg,
+            activeHandle: cropSess.activeHandle,
+          },
+          canvasPt,
+          state.camera.zoom,
+          false
+        );
+        if (hovered !== cropSess.activeHandle) {
+          state.setCropActiveHandle(hovered);
+        }
+      }
+      return;
+    }
     tracked.pt = screenPt;
+
+    if (this.mode.kind === 'crop-handle') {
+      const pointerSrc = canvasToSource(canvasPt, this.mode.liveTransform);
+      const nextRect = resizeCropRectByHandle({
+        initialRect: this.mode.initialRect,
+        handle: this.mode.handle,
+        pointerSrc,
+        startSrc: this.mode.startSrc,
+        assetWidth: this.mode.assetWidth,
+        assetHeight: this.mode.assetHeight,
+        aspectRatio: this.mode.aspectRatio,
+      });
+      state.updateCropSessionRect(nextRect, this.mode.handle);
+      return;
+    }
 
     if (this.mode.kind === 'pinch' && this.activePointers.size >= 2) {
       const pts = Array.from(this.activePointers.values()).map((v) => v.pt);
@@ -815,6 +945,13 @@ export class WorkspacePointerController {
     };
 
     if (this.mode.kind === 'move-layer') {
+      if (!this.mode.hasMoved) {
+        const deadzone = this.mode.isTouch ? 6 : 3;
+        if (distance(screenPt, this.mode.startScreen) < deadzone) {
+          return;
+        }
+        this.mode.hasMoved = true;
+      }
       const dx = canvasPt[0] - this.mode.startCanvas[0];
       const dy = canvasPt[1] - this.mode.startCanvas[1];
       const init = this.mode.initialTransform;
@@ -999,6 +1136,12 @@ export class WorkspacePointerController {
     }
 
     const state = this.getState();
+
+    if (this.mode.kind === 'crop-handle') {
+      this.mode = { kind: 'idle' };
+      state.setCropActiveHandle(null);
+      return;
+    }
 
     if (this.mode.kind === 'paint-mask') {
       const { mask, beforeCanvas } = this.mode;

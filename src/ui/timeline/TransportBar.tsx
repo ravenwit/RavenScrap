@@ -30,6 +30,7 @@ import {
   MIN_SEQUENCE_DURATION_SECONDS,
   formatTimecode,
   parseTimecode,
+  toEvenDimension,
 } from '@core/timeline/timebase';
 import {
   MAX_TIMELINE_ZOOM,
@@ -37,9 +38,10 @@ import {
   useEditorStore,
 } from '@ui/store/useEditorStore';
 
-const SEQUENCE_ASPECT_PRESETS = [
+export const SEQUENCE_ASPECT_PRESETS = [
   { id: '16:9-hd', label: '16:9 HD (1920×1080)', w: 1920, h: 1080 },
   { id: '9:16-reel', label: '9:16 Reels (1080×1920)', w: 1080, h: 1920 },
+  { id: '4:3-art', label: '4:3 Artboard (1920×1440)', w: 1920, h: 1440 },
   { id: '1:1-sq', label: '1:1 Square (1080×1080)', w: 1080, h: 1080 },
   { id: '4:5-port', label: '4:5 Portrait (1080×1350)', w: 1080, h: 1350 },
   { id: '16:9-4k', label: '16:9 4K UHD (3840×2160)', w: 3840, h: 2160 },
@@ -74,6 +76,7 @@ export const TransportBar: React.FC = () => {
   const [tcDraft, setTcDraft] = useState<string | null>(null);
   const [durDraft, setDurDraft] = useState<string | null>(null);
 
+  const canvas = useEditorStore((s) => s.document.canvas);
   const tl = useEditorStore((s) => s.document.timeline);
   const playheadTick = useEditorStore((s) => s.playheadTick);
   const isPlaying = useEditorStore((s) => s.isPlaying);
@@ -104,9 +107,16 @@ export const TransportBar: React.FC = () => {
 
   const formattedTc = formatTimecode(playheadTick, tl.fps);
   const durationSec = Math.round(tl.durationTicks / TICKS_PER_SECOND);
+  const evenPhotoW = toEvenDimension(canvas.width);
+  const evenPhotoH = toEvenDimension(canvas.height);
   const matchedPreset = SEQUENCE_ASPECT_PRESETS.find(
     (p) => p.w === tl.width && p.h === tl.height
   );
+  const sequenceSelectValue = tl.matchCanvasDimensions
+    ? 'match-photo'
+    : matchedPreset
+      ? matchedPreset.id
+      : 'custom';
 
   const selectedHasLink = selectedClipIds.some((id) => {
     const v = tl.videoClips.find((c) => c.id === id);
@@ -307,21 +317,33 @@ export const TransportBar: React.FC = () => {
       <div className="transport-group">
         <select
           className="transport-select"
-          title="Independent Video Sequence Aspect Ratio & Resolution"
-          value={matchedPreset ? matchedPreset.id : 'custom'}
+          aria-label="Video Sequence Aspect Ratio and Resolution"
+          title="Video Sequence Aspect Ratio & Resolution (select Match Photo to lock 1:1 to Photo Artboard)"
+          value={sequenceSelectValue}
           onChange={(e) => {
+            if (e.target.value === 'match-photo') {
+              updateSequenceSettings({ matchCanvasDimensions: true });
+              return;
+            }
             const found = SEQUENCE_ASPECT_PRESETS.find((p) => p.id === e.target.value);
             if (found) {
-              updateSequenceSettings({ width: found.w, height: found.h });
+              updateSequenceSettings({
+                width: found.w,
+                height: found.h,
+                matchCanvasDimensions: false,
+              });
             }
           }}
         >
+          <option value="match-photo">
+            Match Photo ({evenPhotoW}×{evenPhotoH})
+          </option>
           {SEQUENCE_ASPECT_PRESETS.map((p) => (
             <option key={p.id} value={p.id}>
               {p.label}
             </option>
           ))}
-          {!matchedPreset && (
+          {!tl.matchCanvasDimensions && !matchedPreset && (
             <option value="custom">
               Custom ({tl.width}×{tl.height})
             </option>
@@ -330,6 +352,7 @@ export const TransportBar: React.FC = () => {
 
         <select
           className="transport-select"
+          aria-label="Sequence Frame Rate"
           title="Sequence Frame Rate (FPS)"
           value={tl.fps}
           onChange={(e) =>

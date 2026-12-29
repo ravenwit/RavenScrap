@@ -4,6 +4,7 @@ import {
   createDefaultAppearance,
   createDefaultColorAdjustments,
   createDefaultEdgeStyle,
+  createDefaultTimeline,
   createEmptyDocument,
   createFullPhotoLayer,
   normalizeColorAdjustments,
@@ -17,6 +18,7 @@ import {
   type KeyframeEasing,
   type MaskAnimatableChannel,
   type MediaAssetMeta,
+  type PhotoToVideoFitMode,
   type Point2D,
   type ProjectDocument,
   type ShadowConfig,
@@ -64,6 +66,7 @@ import {
   createSetVideoChannelValueCommand,
   createSetVideoClipTransitionCommand,
   createSlipClipCommand,
+  createSyncAllClipsFromPhotoCommand,
   createSyncClipFromPhotoCommand,
   createToggleAdjustmentMaskStopwatchCommand,
   createToggleChannelStopwatchCommand,
@@ -75,12 +78,31 @@ import {
   createUpdateVideoClipCommand,
 } from '@core/commands/timelineCommands';
 import {
+  applyCropRectToLayer,
+  clampCropRect,
+  computeAlignedTransform,
+  computeFrameFitTransform,
+  computeTransformForTargetSize,
+  fitCropRectToAspect,
+  getInitialCropRectFromLayer,
+  resetLayerCropGeometry,
+  resolveCropAspectRatio,
+  type AlignFrameAction,
+  type CropAspectPresetId,
+  type CropHandleId,
+  type CropRectSource,
+  type FitFrameAction,
+} from '@core/geometry/crop';
+import {
   performClosedLoopCutout,
   performRipSplit,
   type CutoutMode,
 } from '@core/geometry/cutAndRip';
 import { canvasToSource, sourceToCanvas } from '@core/geometry/polygon';
-import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
+import {
+  computeAutoEnhanceAdjustments,
+  isNeutralDevelopSettings,
+} from '@core/imaging/developKernel';
 import {
   backgroundRegistry,
   edgeStyleRegistry,
@@ -97,7 +119,11 @@ import {
 } from '@core/timeline/evaluator';
 import { upsertKeyframe, type CubicBezierTuple } from '@core/timeline/keyframes';
 import type { CollageMotionPresetId } from '@core/timeline/motionPresets';
-import { snapTickToFrame, ticksPerFrame } from '@core/timeline/timebase';
+import {
+  snapTickToFrame,
+  ticksPerFrame,
+  toEvenDimension,
+} from '@core/timeline/timebase';
 import { reconcileClipsAfterLayerSplit } from '@core/timeline/trackOps';
 import {
   hitTestGradientGizmo,
@@ -272,6 +298,20 @@ function buildGradientConfigFromToolParams(
   };
 }
 
+export interface ActiveCropSession {
+  layerId: string;
+  assetWidth: number;
+  assetHeight: number;
+  /** Layer transform in active workspace coordinates captured when opening Crop mode. */
+  referenceTransform: Transform2D;
+  initialRect: CropRectSource;
+  rect: CropRectSource;
+  aspectPreset: CropAspectPresetId;
+  straightenDeg: number;
+  useCleanEdge: boolean;
+  activeHandle: CropHandleId | null;
+}
+
 export interface EditorStoreState {
   document: ProjectDocument;
   history: HistoryState;
@@ -285,7 +325,7 @@ export interface EditorStoreState {
   toolParamsById: Record<string, Record<string, unknown>>;
   inspectorTab: InspectorTabId;
 
-  // Masking, Brush, Live Gradient & Object Selection workflow state
+  // Masking, Brush, Live Gradient, Crop & Object Selection workflow state
   activeMaskTarget: ActiveMaskTarget;
   /** Default mask kind created when stamping cutouts/wands while activeMaskTarget === 'global'. */
   preferredNewMaskKind: 'layer-mask' | 'adjustment-mask';
@@ -293,6 +333,8 @@ export interface EditorStoreState {
   liveBrushSession: LiveBrushPreviewSession | null;
   activeGradientSession: ActiveGradientSession | null;
   activeCutoutStampSession: ActiveCutoutStampSession | null;
+  activeCropSession: ActiveCropSession | null;
+  compareOriginalLayerId: string | null;
   wandFeedback: WandLiveFeedbackOverlay | null;
   brushRenderTick: number;
 
@@ -346,6 +388,33 @@ export interface EditorStoreState {
     coalesceKey?: string
   ) => void;
   flipSelectedLayers: (axis: 'x' | 'y') => void;
+  rotateSelectedLayers90: (direction: 'cw' | 'ccw') => void;
+  alignSelectedLayersToFrame: (action: AlignFrameAction) => void;
+  fitSelectedLayersToFrame: (action: FitFrameAction) => void;
+  nudgeSelectedLayers: (dx: number, dy: number) => void;
+  setLayerTargetDimension: (
+    layerId: string,
+    axis: 'width' | 'height',
+    targetPx: number,
+    lockAspect: boolean
+  ) => void;
+
+  // Non-destructive interactive Photo Crop & Straighten
+  beginCropSession: (layerId?: string) => void;
+  updateCropSessionRect: (rect: CropRectSource, activeHandle?: CropHandleId | null) => void;
+  setCropActiveHandle: (handle: CropHandleId | null) => void;
+  setCropAspectPreset: (preset: CropAspectPresetId) => void;
+  setCropStraightenDeg: (deg: number) => void;
+  setCropUseCleanEdge: (useCleanEdge: boolean) => void;
+  commitCropSession: () => void;
+  cancelCropSession: () => void;
+  resetLayerCrop: (layerId?: string) => void;
+
+  // Quick Develop helpers
+  autoEnhanceLayer: (layerId: string) => void;
+  resetLayerDevelop: (layerId: string) => void;
+  setCompareOriginalLayerId: (layerId: string | null) => void;
+
   setLayerEdgeStyle: (layerId: string, styleId: string) => void;
   setLayerEdgeParam: (
     layerId: string,
@@ -602,7 +671,14 @@ export interface EditorStoreState {
   cleanUnusedStorageMedia: () => Promise<void>;
 
   updateSequenceSettings: (
-    patch: Partial<{ width: number; height: number; fps: TimelineFps; durationTicks: number }>,
+    patch: Partial<{
+      width: number;
+      height: number;
+      matchCanvasDimensions: boolean;
+      photoFitMode: PhotoToVideoFitMode;
+      fps: TimelineFps;
+      durationTicks: number;
+    }>,
     coalesceKey?: string
   ) => void;
   addTimelineTrack: (kind: 'video' | 'audio') => void;
@@ -713,6 +789,7 @@ export interface EditorStoreState {
   ) => void;
 
   syncClipFromPhoto: (clipId: string) => void;
+  syncAllClipsFromPhoto: () => void;
   pushClipToPhoto: (clipId: string) => void;
   applyMotionPreset: (clipId: string, presetId: CollageMotionPresetId) => void;
   addMarkerAtPlayhead: (label?: string, color?: string) => void;
@@ -993,6 +1070,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   liveBrushSession: null,
   activeGradientSession: null,
   activeCutoutStampSession: null,
+  activeCropSession: null,
+  compareOriginalLayerId: null,
   wandFeedback: null,
   brushRenderTick: 0,
 
@@ -1138,12 +1217,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         toolId === 'mask-gradient' ? s.activeGradientSession : null,
       activeCutoutStampSession:
         toolId === 'mask-object' ? s.activeCutoutStampSession : null,
+      activeCropSession: toolId === 'photo-crop' ? s.activeCropSession : null,
       wandFeedback: null,
       activeStroke: [],
       queuedRipStrokes: [],
       dragStart: null,
       dragCurrent: null,
     }));
+    if (toolId === 'photo-crop' && !get().activeCropSession) {
+      get().beginCropSession();
+    }
   },
 
   activateToolGroup(group) {
@@ -1555,6 +1638,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const fresh = createEmptyDocument(name);
     fresh.canvas.width = width;
     fresh.canvas.height = height;
+    fresh.timeline = createDefaultTimeline(10, width, height, 30, true, 'contain');
     set({
       document: fresh,
       history: createHistoryState(60),
@@ -1567,6 +1651,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       activeMaskTarget: { kind: 'global' },
       activeGradientSession: null,
       activeCutoutStampSession: null,
+      activeCropSession: null,
+      compareOriginalLayerId: null,
       wandFeedback: null,
       activeStroke: [],
       queuedRipStrokes: [],
@@ -1624,6 +1710,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         activeMaskTarget: { kind: 'global' },
         activeGradientSession: null,
         activeCutoutStampSession: null,
+        activeCropSession: null,
+        compareOriginalLayerId: null,
         wandFeedback: null,
         activeStroke: [],
         queuedRipStrokes: [],
@@ -1662,8 +1750,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   flipSelectedLayers(axis) {
-    const { document: doc, selectedLayerIds } = get();
+    const { document: doc, selectedLayerIds, workspaceMode } = get();
     if (selectedLayerIds.length === 0) return;
+
+    if (workspaceMode === 'video' && doc.timeline) {
+      for (const layerId of selectedLayerIds) {
+        const layer = doc.layers.find((l) => l.id === layerId);
+        if (!layer || layer.locked) continue;
+        get().updateVideoTransformInteractive(layerId, (t) => ({
+          ...t,
+          flipX: axis === 'x' ? !t.flipX : t.flipX,
+          flipY: axis === 'y' ? !t.flipY : t.flipY,
+        }));
+      }
+      return;
+    }
+
     const setIds = new Set(selectedLayerIds);
     const afterLayers = doc.layers.map((l) =>
       setIds.has(l.id) && !l.locked
@@ -1684,6 +1786,506 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         afterDoc: { ...doc, layers: afterLayers },
       })
     );
+  },
+
+  rotateSelectedLayers90(direction) {
+    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    if (selectedLayerIds.length === 0) return;
+    const delta = (direction === 'cw' ? 1 : -1) * (Math.PI / 2);
+
+    if (workspaceMode === 'video' && doc.timeline) {
+      for (const layerId of selectedLayerIds) {
+        const layer = doc.layers.find((l) => l.id === layerId);
+        if (!layer || layer.locked) continue;
+        get().updateVideoTransformInteractive(layerId, (t) => ({
+          ...t,
+          rotation: t.rotation + delta,
+        }));
+      }
+      return;
+    }
+
+    const setIds = new Set(selectedLayerIds);
+    const afterLayers = doc.layers.map((l) =>
+      setIds.has(l.id) && !l.locked
+        ? { ...l, transform: { ...l.transform, rotation: l.transform.rotation + delta } }
+        : l
+    );
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: direction === 'cw' ? 'Rotate 90° CW' : 'Rotate 90° CCW',
+        beforeDoc: doc,
+        afterDoc: { ...doc, layers: afterLayers },
+      })
+    );
+  },
+
+  alignSelectedLayersToFrame(action) {
+    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    if (selectedLayerIds.length === 0) return;
+    const isVideo = workspaceMode === 'video' && Boolean(doc.timeline);
+    const frameW = isVideo ? doc.timeline!.width : doc.canvas.width;
+    const frameH = isVideo ? doc.timeline!.height : doc.canvas.height;
+
+    if (isVideo) {
+      for (const layerId of selectedLayerIds) {
+        const layer = doc.layers.find((l) => l.id === layerId);
+        if (!layer || layer.locked) continue;
+        get().updateVideoTransformInteractive(layerId, (t) =>
+          computeAlignedTransform(layer.mask, t, frameW, frameH, action)
+        );
+      }
+      return;
+    }
+
+    const setIds = new Set(selectedLayerIds);
+    const afterLayers = doc.layers.map((l) =>
+      setIds.has(l.id) && !l.locked
+        ? {
+            ...l,
+            transform: computeAlignedTransform(l.mask, l.transform, frameW, frameH, action),
+          }
+        : l
+    );
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Align ${action}`,
+        beforeDoc: doc,
+        afterDoc: { ...doc, layers: afterLayers },
+      })
+    );
+  },
+
+  fitSelectedLayersToFrame(action) {
+    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    if (selectedLayerIds.length === 0) return;
+    const isVideo = workspaceMode === 'video' && Boolean(doc.timeline);
+    const frameW = isVideo ? doc.timeline!.width : doc.canvas.width;
+    const frameH = isVideo ? doc.timeline!.height : doc.canvas.height;
+
+    if (isVideo) {
+      for (const layerId of selectedLayerIds) {
+        const layer = doc.layers.find((l) => l.id === layerId);
+        if (!layer || layer.locked) continue;
+        get().updateVideoTransformInteractive(layerId, (t) =>
+          computeFrameFitTransform(layer.mask, t, frameW, frameH, action)
+        );
+      }
+      return;
+    }
+
+    const setIds = new Set(selectedLayerIds);
+    const afterLayers = doc.layers.map((l) =>
+      setIds.has(l.id) && !l.locked
+        ? {
+            ...l,
+            transform: computeFrameFitTransform(l.mask, l.transform, frameW, frameH, action),
+          }
+        : l
+    );
+    const labels: Record<FitFrameAction, string> = {
+      fit: 'Fit to Frame',
+      fill: 'Fill Frame',
+      'actual-size': 'Set 100% Scale',
+      reset: 'Reset Transform',
+    };
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: labels[action],
+        beforeDoc: doc,
+        afterDoc: { ...doc, layers: afterLayers },
+      })
+    );
+  },
+
+  nudgeSelectedLayers(dx, dy) {
+    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    if (selectedLayerIds.length === 0 || (dx === 0 && dy === 0)) return;
+    const isVideo = workspaceMode === 'video' && Boolean(doc.timeline);
+    const coalesceKey = `nudge:${workspaceMode}:${selectedLayerIds.join(',')}`;
+
+    if (isVideo) {
+      for (const layerId of selectedLayerIds) {
+        const layer = doc.layers.find((l) => l.id === layerId);
+        if (!layer || layer.locked) continue;
+        get().updateVideoTransformInteractive(
+          layerId,
+          (t) => ({ ...t, x: t.x + dx, y: t.y + dy }),
+          `${coalesceKey}:${layerId}`
+        );
+      }
+      return;
+    }
+
+    const setIds = new Set(selectedLayerIds);
+    const afterLayers = doc.layers.map((l) =>
+      setIds.has(l.id) && !l.locked
+        ? { ...l, transform: { ...l.transform, x: l.transform.x + dx, y: l.transform.y + dy } }
+        : l
+    );
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: 'Nudge Piece',
+        coalesceKey,
+        beforeDoc: doc,
+        afterDoc: { ...doc, layers: afterLayers },
+      })
+    );
+  },
+
+  setLayerTargetDimension(layerId, axis, targetPx, lockAspect) {
+    const { document: doc, workspaceMode } = get();
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer || layer.locked) return;
+
+    if (workspaceMode === 'video' && doc.timeline) {
+      get().updateVideoTransformInteractive(
+        layerId,
+        (t) => computeTransformForTargetSize(layer.mask, t, axis, targetPx, lockAspect),
+        `vsize:${layerId}:${axis}`
+      );
+      return;
+    }
+
+    get().updateLayerTransform(
+      layerId,
+      (t) => computeTransformForTargetSize(layer.mask, t, axis, targetPx, lockAspect),
+      `size:${layerId}:${axis}`
+    );
+  },
+
+  beginCropSession(explicitLayerId) {
+    const {
+      document: doc,
+      selectedLayerIds,
+      assets,
+      workspaceMode,
+      playheadTick,
+    } = get();
+
+    let target: FragmentLayer | undefined;
+    if (explicitLayerId) {
+      target = doc.layers.find((l) => l.id === explicitLayerId && !l.locked);
+    }
+    if (!target && selectedLayerIds.length > 0) {
+      const id = selectedLayerIds[selectedLayerIds.length - 1];
+      target = doc.layers.find((l) => l.id === id && !l.locked);
+    }
+    if (!target) {
+      for (let i = doc.layers.length - 1; i >= 0; i--) {
+        const l = doc.layers[i];
+        if (!l.locked && (workspaceMode === 'video' ? l.visibleInVideo !== false : l.visible)) {
+          target = l;
+          break;
+        }
+      }
+    }
+
+    if (!target) {
+      get().pushToast('Select or import an unlocked photo to crop', 'info');
+      return;
+    }
+
+    const meta = doc.assets[target.assetId];
+    const runtime = assets.get(target.assetId);
+    const assetWidth = Math.max(1, meta?.width ?? runtime?.width ?? 1000);
+    const assetHeight = Math.max(1, meta?.height ?? runtime?.height ?? 1000);
+
+    let referenceTransform: Transform2D = { ...target.transform };
+    if (workspaceMode === 'video' && doc.timeline) {
+      const evFrame = evaluateVideoFrameAtTick(doc, playheadTick);
+      const ev = evFrame.videoClips.find((v) => v.layer.id === target!.id);
+      if (ev) {
+        referenceTransform = { ...ev.transform };
+      } else {
+        const clip = doc.timeline.videoClips.find((c) => c.layerId === target!.id);
+        if (clip) {
+          referenceTransform = resolveClipBaseVideoTransform(doc, clip, target);
+        }
+      }
+    }
+
+    const initialRect = getInitialCropRectFromLayer(target, assetWidth, assetHeight);
+    get().pause();
+    set({
+      activeToolId: 'photo-crop',
+      selectedLayerIds: [target.id],
+      activeCropSession: {
+        layerId: target.id,
+        assetWidth,
+        assetHeight,
+        referenceTransform,
+        initialRect,
+        rect: { ...initialRect },
+        aspectPreset: 'free',
+        straightenDeg: 0,
+        useCleanEdge: false,
+        activeHandle: null,
+      },
+    });
+  },
+
+  updateCropSessionRect(rect, activeHandle) {
+    set((s) => {
+      if (!s.activeCropSession) return {};
+      const clamped = clampCropRect(
+        rect,
+        s.activeCropSession.assetWidth,
+        s.activeCropSession.assetHeight
+      );
+      return {
+        activeCropSession: {
+          ...s.activeCropSession,
+          rect: clamped,
+          activeHandle:
+            activeHandle !== undefined ? activeHandle : s.activeCropSession.activeHandle,
+        },
+      };
+    });
+  },
+
+  setCropActiveHandle(handle) {
+    set((s) =>
+      s.activeCropSession
+        ? { activeCropSession: { ...s.activeCropSession, activeHandle: handle } }
+        : {}
+    );
+  },
+
+  setCropAspectPreset(preset) {
+    set((s) => {
+      if (!s.activeCropSession) return {};
+      const sess = s.activeCropSession;
+      const ratio = resolveCropAspectRatio(preset, sess.assetWidth, sess.assetHeight);
+      const nextRect = fitCropRectToAspect(
+        sess.rect,
+        ratio,
+        sess.assetWidth,
+        sess.assetHeight
+      );
+      return {
+        activeCropSession: {
+          ...sess,
+          aspectPreset: preset,
+          rect: nextRect,
+        },
+      };
+    });
+  },
+
+  setCropStraightenDeg(deg) {
+    const safe = Math.max(-45, Math.min(45, Number.isFinite(deg) ? deg : 0));
+    set((s) =>
+      s.activeCropSession
+        ? { activeCropSession: { ...s.activeCropSession, straightenDeg: safe } }
+        : {}
+    );
+  },
+
+  setCropUseCleanEdge(useCleanEdge) {
+    set((s) =>
+      s.activeCropSession
+        ? { activeCropSession: { ...s.activeCropSession, useCleanEdge } }
+        : {}
+    );
+  },
+
+  commitCropSession() {
+    const { document: doc, activeCropSession: sess, workspaceMode, playheadTick } = get();
+    if (!sess) return;
+
+    const target = doc.layers.find((l) => l.id === sess.layerId);
+    if (!target) {
+      set({ activeCropSession: null, activeToolId: 'select-transform' });
+      return;
+    }
+
+    const tl = doc.timeline;
+    const isVideo = workspaceMode === 'video' && Boolean(tl);
+    const activeVideoClip = isVideo
+      ? (tl!.videoClips.find(
+          (c) =>
+            c.layerId === target.id &&
+            playheadTick >= c.inTick &&
+            playheadTick < c.outTick
+        ) ?? tl!.videoClips.find((c) => c.layerId === target.id))
+      : undefined;
+    const isDetachedVideo = Boolean(activeVideoClip && !activeVideoClip.syncTransformWithPhoto);
+
+    const croppedLayer = applyCropRectToLayer(
+      target,
+      sess.rect,
+      sess.assetWidth,
+      sess.assetHeight,
+      isDetachedVideo ? 0 : sess.straightenDeg,
+      sess.useCleanEdge
+    );
+
+    let afterDoc: ProjectDocument = {
+      ...doc,
+      layers: doc.layers.map((l) => (l.id === target.id ? croppedLayer : l)),
+    };
+
+    if (afterDoc.timeline) {
+      afterDoc = reconcileClipsAfterLayerSplit(afterDoc, target, [croppedLayer]);
+
+      // Apply straighten angle to detached Video clip without disturbing Photo rotation
+      if (isDetachedVideo && activeVideoClip && Math.abs(sess.straightenDeg) > 1e-4 && afterDoc.timeline) {
+        const straightenRad = (sess.straightenDeg * Math.PI) / 180;
+        afterDoc = {
+          ...afterDoc,
+          timeline: {
+            ...afterDoc.timeline,
+            videoClips: afterDoc.timeline.videoClips.map((c) => {
+              if (c.id !== activeVideoClip.id) return c;
+              const nextKf = { ...c.keyframes };
+              if (nextKf.rotation && nextKf.rotation.length > 0) {
+                nextKf.rotation = nextKf.rotation.map((k) => ({
+                  ...k,
+                  value: k.value + straightenRad,
+                }));
+              }
+              return {
+                ...c,
+                videoTransform: c.videoTransform
+                  ? {
+                      ...c.videoTransform,
+                      rotation: c.videoTransform.rotation + straightenRad,
+                    }
+                  : c.videoTransform,
+                keyframes: nextKf,
+              };
+            }),
+          },
+        };
+      }
+    }
+
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: 'Crop Photo',
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+    set({ activeCropSession: null, activeToolId: 'select-transform' });
+    get().pushToast(
+      `Cropped to ${Math.round(sess.rect.width)} × ${Math.round(sess.rect.height)} px`,
+      'success'
+    );
+  },
+
+  cancelCropSession() {
+    set((s) => ({
+      activeCropSession: null,
+      activeToolId: s.activeToolId === 'photo-crop' ? 'select-transform' : s.activeToolId,
+    }));
+  },
+
+  resetLayerCrop(explicitLayerId) {
+    const { document: doc, selectedLayerIds, assets, activeCropSession } = get();
+    const targetId =
+      explicitLayerId ??
+      activeCropSession?.layerId ??
+      (selectedLayerIds.length > 0 ? selectedLayerIds[selectedLayerIds.length - 1] : undefined);
+    if (!targetId) return;
+
+    const target = doc.layers.find((l) => l.id === targetId);
+    if (!target || target.locked) return;
+
+    const meta = doc.assets[target.assetId];
+    const runtime = assets.get(target.assetId);
+    const assetWidth = Math.max(1, meta?.width ?? runtime?.width ?? 1000);
+    const assetHeight = Math.max(1, meta?.height ?? runtime?.height ?? 1000);
+
+    if (activeCropSession && activeCropSession.layerId === target.id) {
+      set({
+        activeCropSession: {
+          ...activeCropSession,
+          rect: { x: 0, y: 0, width: assetWidth, height: assetHeight },
+          aspectPreset: 'free',
+          straightenDeg: 0,
+        },
+      });
+      return;
+    }
+
+    const restored = resetLayerCropGeometry(target, assetWidth, assetHeight);
+    let afterDoc: ProjectDocument = {
+      ...doc,
+      layers: doc.layers.map((l) => (l.id === target.id ? restored : l)),
+    };
+    if (afterDoc.timeline) {
+      afterDoc = reconcileClipsAfterLayerSplit(afterDoc, target, [restored]);
+    }
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: 'Reset Crop',
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+    get().pushToast('Restored full uncropped photo', 'info');
+  },
+
+  autoEnhanceLayer(layerId) {
+    const { document: doc, assets } = get();
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer) return;
+    const asset = assets.get(layer.assetId);
+    const sourceEl =
+      asset?.posterCanvas ??
+      (asset && asset.image.naturalWidth > 0 ? asset.image : null);
+    if (!asset || !sourceEl || typeof document === 'undefined') {
+      get().pushToast('Could not analyze photo pixels for Auto Enhance', 'warning');
+      return;
+    }
+
+    const sampleMax = 256;
+    const scale = Math.min(1, sampleMax / Math.max(1, asset.width, asset.height));
+    const sw = Math.max(1, Math.round(asset.width * scale));
+    const sh = Math.max(1, Math.round(asset.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    ctx.drawImage(sourceEl, 0, 0, sw, sh);
+    const imgData = ctx.getImageData(0, 0, sw, sh);
+    canvas.width = 0;
+    canvas.height = 0;
+
+    const patch = computeAutoEnhanceAdjustments(imgData.data);
+    get().updateActiveDevelop(
+      layerId,
+      (prev) => ({
+        ...prev,
+        exposure: patch.exposure,
+        contrast: patch.contrast,
+        highlights: patch.highlights,
+        shadows: patch.shadows,
+        whites: patch.whites,
+        blacks: patch.blacks,
+        vibrance: patch.vibrance,
+      }),
+      'Auto Enhance Tone'
+    );
+    get().pushToast('Applied Auto Enhance tone balance', 'success');
+  },
+
+  resetLayerDevelop(layerId) {
+    get().updateActiveDevelop(
+      layerId,
+      () => createDefaultColorAdjustments(),
+      'Reset All Develop'
+    );
+    set({ compareOriginalLayerId: null });
+    get().pushToast('Reset Develop adjustments', 'info');
+  },
+
+  setCompareOriginalLayerId(layerId) {
+    set({ compareOriginalLayerId: layerId });
   },
 
   setLayerEdgeStyle(layerId, styleId) {
@@ -3257,15 +3859,34 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   setCanvasDimensions(width, height) {
+    const doc = get().document;
     const safeW = Math.min(4096, Math.max(320, Math.round(width)));
     const safeH = Math.min(4096, Math.max(320, Math.round(height)));
-    get().dispatchCommand(
-      createUpdateCanvasCommand(
-        get().document,
-        (c) => ({ ...c, width: safeW, height: safeH }),
-        `Resize Canvas (${safeW}×${safeH})`
-      )
-    );
+    if (doc.timeline?.matchCanvasDimensions) {
+      get().dispatchCommand(
+        createDocumentPatchCommand({
+          label: `Resize Canvas (${safeW}×${safeH})`,
+          beforeDoc: doc,
+          afterDoc: {
+            ...doc,
+            canvas: { ...doc.canvas, width: safeW, height: safeH },
+            timeline: {
+              ...doc.timeline,
+              width: toEvenDimension(safeW),
+              height: toEvenDimension(safeH),
+            },
+          },
+        })
+      );
+    } else {
+      get().dispatchCommand(
+        createUpdateCanvasCommand(
+          doc,
+          (c) => ({ ...c, width: safeW, height: safeH }),
+          `Resize Canvas (${safeW}×${safeH})`
+        )
+      );
+    }
     get().fitCanvasToViewport();
   },
 
@@ -3395,7 +4016,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
                   doc.canvas.width,
                   doc.canvas.height,
                   tl.width,
-                  tl.height
+                  tl.height,
+                  tl.photoFitMode ?? 'contain'
                 ),
               };
             }
@@ -3561,7 +4183,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
                     doc.canvas.width,
                     doc.canvas.height,
                     tl.width,
-                    tl.height
+                    tl.height,
+                    tl.photoFitMode ?? 'contain'
                   ),
                 };
               }
@@ -3688,6 +4311,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set((s) => ({
       document: syncedDoc,
       workspaceMode: mode,
+      activeCropSession: null,
+      compareOriginalLayerId: null,
+      activeToolId: s.activeToolId === 'photo-crop' ? 'select-transform' : s.activeToolId,
       inspectorTab:
         mode === 'video'
           ? 'motion'
@@ -4296,7 +4922,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         coalesceKey
       )
     );
-    if (patch.width !== undefined || patch.height !== undefined) {
+    if (
+      patch.width !== undefined ||
+      patch.height !== undefined ||
+      patch.matchCanvasDimensions !== undefined
+    ) {
       get().fitCanvasToViewport();
     }
   },
@@ -4463,7 +5093,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       ...resolveClipBaseVideoTransform(doc, clip, layer),
     };
 
-    const syncField = (field: 'x' | 'y' | 'scaleX' | 'scaleY' | 'rotation') => {
+    const syncField = (
+      field: 'x' | 'y' | 'scaleX' | 'scaleY' | 'rotation' | 'anchorX' | 'anchorY'
+    ) => {
       const val = nextTransform[field];
       if (Math.abs(val - curTransform[field]) < 1e-6) return;
       if (nextKf[field] && nextKf[field]!.length > 0) {
@@ -4481,6 +5113,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     syncField('scaleX');
     syncField('scaleY');
     syncField('rotation');
+    syncField('anchorX');
+    syncField('anchorY');
+    nextBase.flipX = nextTransform.flipX;
+    nextBase.flipY = nextTransform.flipY;
 
     get().dispatchCommand(
       createUpdateVideoClipCommand(
@@ -4501,6 +5137,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   syncClipFromPhoto(clipId) {
     get().dispatchCommand(createSyncClipFromPhotoCommand(get().document, clipId, true));
     get().pushToast('Synced clip framing from Photo Studio', 'info');
+  },
+
+  syncAllClipsFromPhoto() {
+    get().dispatchCommand(createSyncAllClipsFromPhotoCommand(get().document, true));
+    get().pushToast('Synced all Video clips to match Photo Studio framing', 'success');
   },
 
   pushClipToPhoto(clipId) {

@@ -1085,6 +1085,187 @@ describe('Video Motion Studio Store End-to-End Integration', () => {
     expect(useEditorStore.getState().isShortcutsHelpOpen).toBe(false);
   });
 
+  it('links Video Sequence dimensions to Photo Artboard by default, supports custom framing modes, and bulk-syncs clips with Undo/Redo', () => {
+    const store = useEditorStore.getState();
+    const initialDoc = useEditorStore.getState().document;
+
+    // 1. Default project matches Photo Artboard (1920x1440) with matchCanvasDimensions = true
+    expect(initialDoc.canvas).toMatchObject({ width: 1920, height: 1440 });
+    expect(initialDoc.timeline!.width).toBe(1920);
+    expect(initialDoc.timeline!.height).toBe(1440);
+    expect(initialDoc.timeline!.matchCanvasDimensions).toBe(true);
+    expect(initialDoc.timeline!.photoFitMode).toBe('contain');
+
+    // 2. Resizing Photo Artboard automatically updates linked Video Sequence (clamped even)
+    store.setCanvasDimensions(1081, 1351);
+    let doc = useEditorStore.getState().document;
+    expect(doc.canvas).toMatchObject({ width: 1081, height: 1351 });
+    expect(doc.timeline!.width).toBe(1082);
+    expect(doc.timeline!.height).toBe(1352);
+    expect(doc.timeline!.matchCanvasDimensions).toBe(true);
+
+    // Undo atomically restores BOTH Photo Artboard and linked Video Sequence
+    store.undo();
+    doc = useEditorStore.getState().document;
+    expect(doc.canvas).toMatchObject({ width: 1920, height: 1440 });
+    expect(doc.timeline!.width).toBe(1920);
+    expect(doc.timeline!.height).toBe(1440);
+
+    // 3. Picking an explicit Video Sequence size unlinks matchCanvasDimensions & honors photoFitMode
+    store.updateLayerTransform('layer_a', (t) => ({ ...t, x: 1360, y: 520, scaleX: 1, scaleY: 1 }));
+    store.updateSequenceSettings({ width: 1080, height: 1920, matchCanvasDimensions: false });
+    doc = useEditorStore.getState().document;
+    expect(doc.timeline!.matchCanvasDimensions).toBe(false);
+    expect(doc.timeline!.width).toBe(1080);
+    expect(doc.timeline!.height).toBe(1920);
+
+    // In 'contain' mode (s = 1080/1920 = 0.5625), layer_a scales proportionally to stay inside 9:16 frame
+    let evA = evaluateVideoFrameAtTick(doc, 0).videoClips.find((v) => v.layer.id === 'layer_a')!;
+    expect(evA.transform.scaleX).toBeCloseTo(0.5625, 6);
+    expect(evA.transform.x).toBeCloseTo(540 + 400 * 0.5625, 6);
+
+    // Switching photoFitMode to 'cover' (s = 1920/1440 = 4/3) & 'native' (s = 1) updates framing cleanly
+    store.updateSequenceSettings({ photoFitMode: 'cover' });
+    evA = evaluateVideoFrameAtTick(useEditorStore.getState().document, 0).videoClips.find(
+      (v) => v.layer.id === 'layer_a'
+    )!;
+    expect(evA.transform.scaleX).toBeCloseTo(1920 / 1440, 6);
+
+    store.updateSequenceSettings({ photoFitMode: 'native' });
+    evA = evaluateVideoFrameAtTick(useEditorStore.getState().document, 0).videoClips.find(
+      (v) => v.layer.id === 'layer_a'
+    )!;
+    expect(evA.transform.scaleX).toBeCloseTo(1, 6);
+
+    // 4. Detach both clips in Video Mode, then 1-click Sync All Clips from Photo + Undo
+    store.setWorkspaceMode('video');
+    store.updateVideoTransformInteractive('layer_a', (t) => ({ ...t, x: 200 }));
+    store.updateVideoTransformInteractive('layer_b', (t) => ({ ...t, x: 300 }));
+    expect(
+      useEditorStore.getState().document.timeline!.videoClips.every((c) => !c.syncTransformWithPhoto)
+    ).toBe(true);
+
+    store.syncAllClipsFromPhoto();
+    expect(
+      useEditorStore.getState().document.timeline!.videoClips.every((c) => c.syncTransformWithPhoto)
+    ).toBe(true);
+
+    store.undo();
+    expect(
+      useEditorStore.getState().document.timeline!.videoClips.every((c) => !c.syncTransformWithPhoto)
+    ).toBe(true);
+  });
+
+  it('supports interactive non-destructive Crop & Straighten, Reset Crop, Rotate 90°, Align, Fit, Nudge, Exact Size & mode-aware Flip', () => {
+    const store = useEditorStore.getState();
+    store.selectLayers(['layer_a']);
+    store.updateLayerTransform('layer_a', (t) => ({
+      ...t,
+      x: 960,
+      y: 720,
+      scaleX: 0.8,
+      scaleY: 0.8,
+      rotation: 0.2,
+    }));
+
+    const beforeLayer = useEditorStore.getState().document.layers.find((l) => l.id === 'layer_a')!;
+    const probeBefore = sourceToCanvas([250, 180], beforeLayer.transform);
+
+    // 1. Begin crop session -> lock 1:1 -> set rect -> apply -> verify zero-jump pixel invariance
+    store.beginCropSession('layer_a');
+    expect(useEditorStore.getState().activeCropSession?.layerId).toBe('layer_a');
+    store.setCropAspectPreset('1:1');
+    const sessionAfterAspect = useEditorStore.getState().activeCropSession!;
+    expect(sessionAfterAspect.rect.width).toBeCloseTo(sessionAfterAspect.rect.height, 4);
+
+    store.updateCropSessionRect({ x: 100, y: 50, width: 300, height: 300 });
+    store.commitCropSession();
+    expect(useEditorStore.getState().activeCropSession).toBeNull();
+
+    const croppedLayer = useEditorStore.getState().document.layers.find((l) => l.id === 'layer_a')!;
+    expect(croppedLayer.mask.outer).toEqual([
+      [100, 50],
+      [400, 50],
+      [400, 350],
+      [100, 350],
+    ]);
+    const probeAfter = sourceToCanvas([250, 180], croppedLayer.transform);
+    expect(probeAfter[0]).toBeCloseTo(probeBefore[0], 6);
+    expect(probeAfter[1]).toBeCloseTo(probeBefore[1], 6);
+
+    // Reset Crop restores full 600x400 mask non-destructively and Undo re-applies crop
+    store.resetLayerCrop('layer_a');
+    const resetLayer = useEditorStore.getState().document.layers.find((l) => l.id === 'layer_a')!;
+    expect(resetLayer.mask.outer).toEqual([
+      [0, 0],
+      [600, 0],
+      [600, 400],
+      [0, 400],
+    ]);
+    store.undo();
+    expect(
+      useEditorStore.getState().document.layers.find((l) => l.id === 'layer_a')!.mask.outer
+    ).toEqual([
+      [100, 50],
+      [400, 50],
+      [400, 350],
+      [100, 350],
+    ]);
+
+    // 2. Rotate 90° CW/CCW, Exact W×H, Align, Fit, and Keyboard Nudging in Photo Mode
+    const rotBefore = useEditorStore.getState().document.layers[0].transform.rotation;
+    store.rotateSelectedLayers90('cw');
+    expect(useEditorStore.getState().document.layers[0].transform.rotation).toBeCloseTo(
+      rotBefore + Math.PI / 2,
+      6
+    );
+    store.rotateSelectedLayers90('ccw');
+    expect(useEditorStore.getState().document.layers[0].transform.rotation).toBeCloseTo(
+      rotBefore,
+      6
+    );
+
+    // Exact rendered width on 300x300 cropped layer -> 450px locked => scaleX = 1.5, scaleY = 1.5
+    store.setLayerTargetDimension('layer_a', 'width', 450, true);
+    expect(useEditorStore.getState().document.layers[0].transform.scaleX).toBeCloseTo(1.5, 5);
+    expect(useEditorStore.getState().document.layers[0].transform.scaleY).toBeCloseTo(1.5, 5);
+
+    // Nudge +10px X, -5px Y
+    const xBeforeNudge = useEditorStore.getState().document.layers[0].transform.x;
+    const yBeforeNudge = useEditorStore.getState().document.layers[0].transform.y;
+    store.nudgeSelectedLayers(10, -5);
+    expect(useEditorStore.getState().document.layers[0].transform.x).toBeCloseTo(xBeforeNudge + 10, 6);
+    expect(useEditorStore.getState().document.layers[0].transform.y).toBeCloseTo(yBeforeNudge - 5, 6);
+
+    // Align center-h & center-v, Fit to Frame, and Reset Develop
+    store.alignSelectedLayersToFrame('center-h');
+    store.alignSelectedLayersToFrame('center-v');
+    expect(useEditorStore.getState().document.layers[0].transform.x).toBeCloseTo(960, 4);
+    expect(useEditorStore.getState().document.layers[0].transform.y).toBeCloseTo(720, 4);
+
+    store.fitSelectedLayersToFrame('reset');
+    expect(useEditorStore.getState().document.layers[0].transform.rotation).toBe(0);
+
+    // 3. Mode-aware Flip H works on detached Video clip without touching Photo layer
+    store.setWorkspaceMode('video');
+    store.updateVideoTransformInteractive('layer_a', (t) => ({ ...t, x: 700 }));
+    expect(useEditorStore.getState().document.layers[0].transform.flipX).toBe(false);
+    store.flipSelectedLayers('x');
+    const afterVideoFlipDoc = useEditorStore.getState().document;
+    expect(afterVideoFlipDoc.layers[0].transform.flipX).toBe(false); // Photo untouched!
+    const clipAfterFlip = afterVideoFlipDoc.timeline!.videoClips.find((c) => c.layerId === 'layer_a')!;
+    expect(clipAfterFlip.videoTransform?.flipX).toBe(true);
+
+    // 4. Reset All Develop restores neutral adjustments
+    store.setLayerColor('layer_a', { exposure: 1.2, contrast: 35, brightness: 18 });
+    expect(useEditorStore.getState().document.layers[0].appearance.color.exposure).toBe(1.2);
+    expect(useEditorStore.getState().document.layers[0].appearance.color.brightness).toBe(18);
+    store.resetLayerDevelop('layer_a');
+    expect(useEditorStore.getState().document.layers[0].appearance.color).toEqual(
+      createDefaultColorAdjustments()
+    );
+  });
+
   afterEach(() => {
     useEditorStore.getState().pause();
   });

@@ -370,11 +370,18 @@ export interface TimelineMarker {
 
 export type TimelineFps = 12 | 24 | 25 | 30 | 50 | 60;
 
+/** Controls how Photo Studio coordinates map into a differently-sized Video Sequence frame. */
+export type PhotoToVideoFitMode = 'contain' | 'cover' | 'native';
+
 export interface TimelineDocument {
   /** Independent even integer width (e.g., 1920 or 1080). */
   width: number;
   /** Independent even integer height (e.g., 1080 or 1920). */
   height: number;
+  /** When true, Video Sequence dimensions automatically mirror even-clamped Photo Artboard dimensions. */
+  matchCanvasDimensions?: boolean;
+  /** Proportional mapping strategy when Video Sequence dimensions differ from Photo Artboard (default: 'contain'). */
+  photoFitMode?: PhotoToVideoFitMode;
   fps: TimelineFps;
   durationTicks: number;
   tracks: TimelineTrack[];
@@ -615,11 +622,15 @@ export function createDefaultTimeline(
   durationSeconds = 10,
   width = 1920,
   height = 1080,
-  fps: TimelineFps = 30
+  fps: TimelineFps = 30,
+  matchCanvasDimensions = false,
+  photoFitMode: PhotoToVideoFitMode = 'contain'
 ): TimelineDocument {
   return {
     width: Math.max(64, Math.min(4096, Math.round(width / 2) * 2)),
     height: Math.max(64, Math.min(4096, Math.round(height / 2) * 2)),
+    matchCanvasDimensions,
+    photoFitMode,
     fps,
     durationTicks: Math.max(TICKS_PER_SECOND, Math.round(durationSeconds * TICKS_PER_SECOND)),
     tracks: [
@@ -649,14 +660,16 @@ export function createDefaultTimeline(
 }
 
 export function createEmptyDocument(name = 'Untitled RavenScrap'): ProjectDocument {
+  const defaultWidth = 1920;
+  const defaultHeight = 1440;
   return {
     schemaVersion: 2,
     id: `proj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     name,
     updatedAt: Date.now(),
     canvas: {
-      width: 1920,
-      height: 1440,
+      width: defaultWidth,
+      height: defaultHeight,
       background: {
         pluginId: 'paper-grain',
         params: {
@@ -667,7 +680,7 @@ export function createEmptyDocument(name = 'Untitled RavenScrap'): ProjectDocume
     },
     assets: {},
     layers: [],
-    timeline: createDefaultTimeline(),
+    timeline: createDefaultTimeline(10, defaultWidth, defaultHeight, 30, true, 'contain'),
   };
 }
 

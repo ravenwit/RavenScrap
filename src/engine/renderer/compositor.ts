@@ -1,9 +1,11 @@
-import type {
-  FragmentLayer,
-  Point2D,
-  ProjectDocument,
-  Transform2D,
+import {
+  createDefaultColorAdjustments,
+  type FragmentLayer,
+  type Point2D,
+  type ProjectDocument,
+  type Transform2D,
 } from '@core/document/types';
+import type { CropHandleId } from '@core/geometry/crop';
 import {
   canvasToSource,
   distance,
@@ -14,6 +16,7 @@ import {
 import {
   backgroundRegistry,
   toolRegistry,
+  type ActiveCropGizmoOverlay,
   type ActiveCutoutStampGizmoOverlay,
   type ActiveGradientGizmoOverlay,
   type WandLiveFeedbackOverlay,
@@ -494,6 +497,237 @@ export function buildVideoPoolSlotKey(ev: EvaluatedVideoClip): string {
   return `${ev.layer.assetId}:${ev.clip.inTick}:${Math.round(ev.clip.sourceInTick)}:${ev.clip.speed.toFixed(2)}`;
 }
 
+/**
+ * Hit-tests the 8 crop handles (`nw, ne, se, sw, n, s, e, w`) and interior `'move'` area
+ * accurately across arbitrary layer rotations, flips, and non-uniform scales.
+ */
+export function hitTestCropHandles(
+  crop: ActiveCropGizmoOverlay,
+  canvasPt: Point2D,
+  viewportZoom: number,
+  isTouch: boolean
+): CropHandleId | null {
+  const { rect, liveTransform } = crop;
+  const hitRadius = (isTouch ? 24 : 13) / Math.max(0.05, viewportZoom);
+
+  const x0 = rect.x;
+  const y0 = rect.y;
+  const x1 = rect.x + rect.width;
+  const y1 = rect.y + rect.height;
+  const mx = (x0 + x1) * 0.5;
+  const my = (y0 + y1) * 0.5;
+
+  const handles: Array<{ id: CropHandleId; src: Point2D }> = [
+    { id: 'nw', src: [x0, y0] },
+    { id: 'ne', src: [x1, y0] },
+    { id: 'se', src: [x1, y1] },
+    { id: 'sw', src: [x0, y1] },
+    { id: 'n', src: [mx, y0] },
+    { id: 'e', src: [x1, my] },
+    { id: 's', src: [mx, y1] },
+    { id: 'w', src: [x0, my] },
+  ];
+
+  let bestId: CropHandleId | null = null;
+  let bestDist = hitRadius;
+  for (const h of handles) {
+    const pt = sourceToCanvas(h.src, liveTransform);
+    const d = distance(canvasPt, pt);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestId = h.id;
+    }
+  }
+  if (bestId) return bestId;
+
+  const srcPt = canvasToSource(canvasPt, liveTransform);
+  if (srcPt[0] >= x0 && srcPt[0] <= x1 && srcPt[1] >= y0 && srcPt[1] <= y1) {
+    return 'move';
+  }
+  return null;
+}
+
+function drawActiveCropOverlay(
+  ctx: CanvasRenderingContext2D,
+  crop: ActiveCropGizmoOverlay,
+  assets: Map<string, LoadedAssetRuntime>,
+  viewportZoom: number
+): void {
+  const { rect, liveTransform: t, assetId, assetWidth, assetHeight, straightenDeg, activeHandle } = crop;
+  const inv = 1 / Math.max(0.05, viewportZoom);
+  const asset = assets.get(assetId);
+  const srcEl =
+    asset?.posterCanvas ??
+    (asset && asset.image.naturalWidth > 0 ? asset.image : null);
+
+  // 1. Render full uncropped original image with dimmed outside scrim so user can crop or expand non-destructively
+  ctx.save();
+  ctx.translate(t.x, t.y);
+  ctx.rotate(t.rotation);
+  ctx.scale((t.flipX ? -1 : 1) * t.scaleX, (t.flipY ? -1 : 1) * t.scaleY);
+  ctx.translate(-t.anchorX, -t.anchorY);
+
+  if (srcEl) {
+    ctx.drawImage(srcEl, 0, 0, assetWidth, assetHeight);
+  }
+
+  // Dark scrim strictly outside crop rect inside full photo bounds
+  ctx.beginPath();
+  ctx.rect(0, 0, assetWidth, assetHeight);
+  ctx.rect(rect.x, rect.y, rect.width, rect.height);
+  ctx.fillStyle = 'rgba(8, 10, 14, 0.64)';
+  ctx.fill('evenodd');
+
+  // Subtle dashed boundary of the full uncropped photo
+  const avgScale = Math.max(0.05, (t.scaleX + t.scaleY) * 0.5);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.lineWidth = (1 * inv) / avgScale;
+  ctx.setLineDash([(5 * inv) / avgScale, (4 * inv) / avgScale]);
+  ctx.strokeRect(0, 0, assetWidth, assetHeight);
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // 2. Crisp screen-space crop frame, Rule-of-Thirds (or 6x6 Straighten) grid, and 8 tactile handles
+  const nw = sourceToCanvas([rect.x, rect.y], t);
+  const ne = sourceToCanvas([rect.x + rect.width, rect.y], t);
+  const se = sourceToCanvas([rect.x + rect.width, rect.y + rect.height], t);
+  const sw = sourceToCanvas([rect.x, rect.y + rect.height], t);
+
+  const lerpPt = (a: Point2D, b: Point2D, u: number): Point2D => [
+    a[0] + (b[0] - a[0]) * u,
+    a[1] + (b[1] - a[1]) * u,
+  ];
+
+  ctx.save();
+
+  // Rule of thirds (3x3) or fine horizon grid (6x6 while straightening)
+  const divs = Math.abs(straightenDeg) > 0.05 ? 6 : 3;
+  ctx.strokeStyle =
+    divs === 6 ? 'rgba(250, 204, 21, 0.48)' : 'rgba(255, 255, 255, 0.42)';
+  ctx.lineWidth = 1 * inv;
+  ctx.beginPath();
+  for (let i = 1; i < divs; i++) {
+    const u = i / divs;
+    const tPt = lerpPt(nw, ne, u);
+    const bPt = lerpPt(sw, se, u);
+    ctx.moveTo(tPt[0], tPt[1]);
+    ctx.lineTo(bPt[0], bPt[1]);
+
+    const lPt = lerpPt(nw, sw, u);
+    const rPt = lerpPt(ne, se, u);
+    ctx.moveTo(lPt[0], lPt[1]);
+    ctx.lineTo(rPt[0], rPt[1]);
+  }
+  ctx.stroke();
+
+  // Outer contrast border + crisp white frame
+  const strokeQuad = () => {
+    ctx.beginPath();
+    ctx.moveTo(nw[0], nw[1]);
+    ctx.lineTo(ne[0], ne[1]);
+    ctx.lineTo(se[0], se[1]);
+    ctx.lineTo(sw[0], sw[1]);
+    ctx.closePath();
+    ctx.stroke();
+  };
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+  ctx.lineWidth = 3.2 * inv;
+  strokeQuad();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.6 * inv;
+  strokeQuad();
+
+  const unitDir = (from: Point2D, to: Point2D): Point2D => {
+    const dx = to[0] - from[0];
+    const dy = to[1] - from[1];
+    const len = Math.hypot(dx, dy);
+    return len > 1e-4 ? [dx / len, dy / len] : [1, 0];
+  };
+
+  const armLen = 14 * inv;
+  const edgeLen = 16 * inv;
+
+  // 4 L-bracket corners
+  const corners: Array<{ id: CropHandleId; p: Point2D; a: Point2D; b: Point2D }> = [
+    { id: 'nw', p: nw, a: ne, b: sw },
+    { id: 'ne', p: ne, a: nw, b: se },
+    { id: 'se', p: se, a: sw, b: ne },
+    { id: 'sw', p: sw, a: se, b: nw },
+  ];
+
+  for (const c of corners) {
+    const uA = unitDir(c.p, c.a);
+    const uB = unitDir(c.p, c.b);
+    const isAct = activeHandle === c.id;
+    ctx.beginPath();
+    ctx.moveTo(c.p[0] + uA[0] * armLen, c.p[1] + uA[1] * armLen);
+    ctx.lineTo(c.p[0], c.p[1]);
+    ctx.lineTo(c.p[0] + uB[0] * armLen, c.p[1] + uB[1] * armLen);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.lineWidth = 6 * inv;
+    ctx.stroke();
+    ctx.strokeStyle = isAct ? '#f59e0b' : '#ffffff';
+    ctx.lineWidth = 3.4 * inv;
+    ctx.stroke();
+  }
+
+  // 4 Edge grip bars
+  const edges: Array<{ id: CropHandleId; a: Point2D; b: Point2D }> = [
+    { id: 'n', a: nw, b: ne },
+    { id: 'e', a: ne, b: se },
+    { id: 's', a: se, b: sw },
+    { id: 'w', a: sw, b: nw },
+  ];
+  for (const edge of edges) {
+    const mid = lerpPt(edge.a, edge.b, 0.5);
+    const dir = unitDir(edge.a, edge.b);
+    const isAct = activeHandle === edge.id;
+    ctx.beginPath();
+    ctx.moveTo(mid[0] - dir[0] * edgeLen * 0.5, mid[1] - dir[1] * edgeLen * 0.5);
+    ctx.lineTo(mid[0] + dir[0] * edgeLen * 0.5, mid[1] + dir[1] * edgeLen * 0.5);
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.lineWidth = 5.6 * inv;
+    ctx.stroke();
+    ctx.strokeStyle = isAct ? '#f59e0b' : '#ffffff';
+    ctx.lineWidth = 3 * inv;
+    ctx.stroke();
+  }
+
+  // Live pixel dimensions pill badge
+  const topY = Math.min(nw[1], ne[1], se[1], sw[1]);
+  const centerX = (nw[0] + ne[0] + se[0] + sw[0]) * 0.25;
+  const label =
+    Math.abs(straightenDeg) >= 0.05
+      ? `${Math.round(rect.width)} × ${Math.round(rect.height)} px · ${straightenDeg > 0 ? '+' : ''}${straightenDeg.toFixed(1)}°`
+      : `${Math.round(rect.width)} × ${Math.round(rect.height)} px`;
+  const fontSize = Math.max(9, Math.round(11 * inv));
+  ctx.font = `600 ${fontSize}px Inter, -apple-system, sans-serif`;
+  const textW = ctx.measureText(label).width;
+  const padX = 8 * inv;
+  const pillH = 20 * inv;
+  const pillW = textW + padX * 2;
+  const pillX = centerX - pillW * 0.5;
+  const pillY = topY - pillH - 10 * inv;
+
+  ctx.fillStyle = 'rgba(18, 18, 24, 0.9)';
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+  ctx.lineWidth = 1.2 * inv;
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, 6 * inv);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#fef3c7';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, centerX, pillY + pillH * 0.5);
+
+  ctx.restore();
+}
+
 export interface ViewportRenderParams {
   ctx: CanvasRenderingContext2D;
   cssWidth: number;
@@ -518,7 +752,10 @@ export interface ViewportRenderParams {
   altPressed: boolean;
   activeGradientGizmo?: ActiveGradientGizmoOverlay | null;
   activeCutoutStampGizmo?: ActiveCutoutStampGizmoOverlay | null;
+  activeCropGizmo?: ActiveCropGizmoOverlay | null;
   wandFeedback?: WandLiveFeedbackOverlay | null;
+  /** When set, renders this layer with neutral Develop adjustments for instant Before/After inspection. */
+  compareOriginalLayerId?: string | null;
   // Video Motion Mode fields
   workspaceMode?: 'photo' | 'video';
   evaluatedVideoFrame?: EvaluatedTimelineFrame | null;
@@ -553,7 +790,9 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     altPressed,
     activeGradientGizmo,
     activeCutoutStampGizmo,
+    activeCropGizmo,
     wandFeedback,
+    compareOriginalLayerId = null,
     workspaceMode = 'photo',
     evaluatedVideoFrame,
     videoPool,
@@ -601,8 +840,22 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
 
     // Draw active video & photo craft clips (unclipped so off-frame pasteboard scraps stay visible!)
     for (const ev of evaluatedVideoFrame.videoClips) {
+      if (activeCropGizmo && activeCropGizmo.layerId === ev.layer.id) continue;
       const asset = assets.get(ev.layer.assetId);
       if (!asset) continue;
+
+      const isCompareOrig = compareOriginalLayerId === ev.layer.id;
+      const renderLayer: FragmentLayer = isCompareOrig
+        ? {
+            ...ev.layer,
+            id: `${ev.layer.id}__before`,
+            appearance: { ...ev.layer.appearance, color: createDefaultColorAdjustments() },
+            adjustmentMasks: [],
+          }
+        : ev.layer;
+      const renderGpuColor = isCompareOrig
+        ? { exposure: 0, contrast: 0, saturation: 0, temperature: 0, blur: 0, developMix: 0, isNeutral: true }
+        : ev.gpuColor;
 
       const scaleOverride =
         Math.max(ev.transform.scaleX, ev.transform.scaleY) * camera.zoom * dpr;
@@ -619,34 +872,34 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
           isPlaying,
         });
         bitmap = videoEdgeCache.renderLiveVideoFragment({
-          layer: ev.layer,
+          layer: renderLayer,
           source: frameSource,
           sourceWidth: asset.width,
           sourceHeight: asset.height,
           masks,
           desiredScale: scaleOverride,
-          gpuColor: ev.gpuColor,
+          gpuColor: renderGpuColor,
           layerMaskTransform: ev.layerMaskTransform,
-          adjustmentMaskTransforms: ev.adjustmentMaskTransforms,
+          adjustmentMaskTransforms: isCompareOrig ? {} : ev.adjustmentMaskTransforms,
           dipToBlack: ev.dipToBlack,
         });
       } else {
         bitmap = cache.getOrRenderAnimatedPhoto({
-          layer: ev.layer,
+          layer: renderLayer,
           asset,
           masks,
           viewportZoom: camera.zoom,
           dpr,
           scaleOverride,
-          gpuColor: ev.gpuColor,
+          gpuColor: renderGpuColor,
           layerMaskTransform: ev.layerMaskTransform,
-          adjustmentMaskTransforms: ev.adjustmentMaskTransforms,
+          adjustmentMaskTransforms: isCompareOrig ? {} : ev.adjustmentMaskTransforms,
           dipToBlack: ev.dipToBlack,
         });
       }
 
       if (!bitmap) continue;
-      drawLayerBitmap(ctx, ev.layer, bitmap, physicalShadowScale, {
+      drawLayerBitmap(ctx, renderLayer, bitmap, physicalShadowScale, {
         transform: ev.transform,
         opacity: ev.opacity,
         shadowBlur: ev.shadowBlur,
@@ -713,8 +966,9 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     ctx.save();
     ctx.font = `${Math.round(11 * inv)}px Inter, -apple-system, sans-serif`;
     ctx.fillStyle = 'rgba(245, 158, 11, 0.75)';
+    const linkedSuffix = evaluatedVideoFrame.timeline.matchCanvasDimensions ? ' · MATCH PHOTO' : '';
     ctx.fillText(
-      `SEQUENCE ${cw}×${ch} · ${evaluatedVideoFrame.timeline.fps} FPS`,
+      `SEQUENCE ${cw}×${ch} · ${evaluatedVideoFrame.timeline.fps} FPS${linkedSuffix}`,
       0,
       -8 * inv
     );
@@ -725,7 +979,7 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     const activeSelectedClips = evaluatedVideoFrame.videoClips.filter(
       (ev) => selectedSet.has(ev.layer.id) || selectedClipSet.has(ev.clip.id)
     );
-    if (!isPlaying) {
+    if (!isPlaying && !activeCropGizmo) {
       for (const ev of activeSelectedClips) {
         drawMotionPathOverlay(ctx, doc, ev, camera.zoom);
       }
@@ -747,16 +1001,27 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
 
     for (const layer of doc.layers) {
       if (!layer.visible) continue;
+      if (activeCropGizmo && activeCropGizmo.layerId === layer.id) continue;
       const asset = assets.get(layer.assetId);
       if (!asset) continue;
+
+      const isCompareOrig = compareOriginalLayerId === layer.id;
+      const renderLayer: FragmentLayer = isCompareOrig
+        ? {
+            ...layer,
+            id: `${layer.id}__before`,
+            appearance: { ...layer.appearance, color: createDefaultColorAdjustments() },
+            adjustmentMasks: [],
+          }
+        : layer;
 
       const bitmap =
         liveBrushSession && liveBrushSession.layerId === layer.id
           ? liveBrushSession.compositeFrame(layer, masks)
-          : cache.getOrRender(layer, asset, masks, camera.zoom, dpr);
+          : cache.getOrRender(renderLayer, asset, masks, camera.zoom, dpr);
 
       if (!bitmap) continue;
-      drawLayerBitmap(ctx, layer, bitmap, physicalShadowScale);
+      drawLayerBitmap(ctx, renderLayer, bitmap, physicalShadowScale);
     }
 
     if (showMaskOverlay && selectedLayerIds.length > 0 && activeMaskTarget.kind !== 'global') {
@@ -786,8 +1051,8 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     selectedLayersForOverlay = doc.layers.filter((l) => selectedSet.has(l.id) && l.visible);
   }
 
-  // 3. Selection outlines & transform handles (hidden while playing video for clean Program Monitor preview)
-  if (!isPlaying) {
+  // 3. Selection outlines & transform handles (hidden while playing video or actively cropping)
+  if (!isPlaying && !activeCropGizmo) {
     const showTransformHandles =
       activeToolId === 'select-transform' && selectedLayersForOverlay.length === 1;
     for (const layer of selectedLayersForOverlay) {
@@ -811,6 +1076,7 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
       selectedLayers: selectedLayersForOverlay,
       activeGradientGizmo,
       activeCutoutStampGizmo,
+      activeCropGizmo,
       wandFeedback,
     });
   }
@@ -818,6 +1084,11 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
   // 5. Live Cutout Mask Stamp Transform Gizmo
   if (activeCutoutStampGizmo) {
     drawCutoutStampGizmo(ctx, activeCutoutStampGizmo, camera.zoom);
+  }
+
+  // 6. Interactive Non-Destructive Crop & Straighten Overlay
+  if (activeCropGizmo) {
+    drawActiveCropOverlay(ctx, activeCropGizmo, assets, camera.zoom);
   }
 
   ctx.restore();

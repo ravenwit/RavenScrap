@@ -1,16 +1,33 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  Check,
   ChevronDown,
   ChevronRight,
   Clapperboard,
+  Crop,
   Dices,
+  Eye,
   FlipHorizontal2,
   FlipVertical2,
   Layers,
+  Link2,
+  Maximize2,
+  Minimize2,
   Paintbrush,
+  RefreshCw,
   RotateCcw,
+  RotateCw,
   Scissors,
   Sliders,
+  Unlink2,
+  Wand2,
+  X,
 } from 'lucide-react';
 import {
   createDefaultColorAdjustments,
@@ -21,8 +38,14 @@ import {
   normalizeColorAdjustments,
   type BlendMode,
   type ColorAdjustments,
+  type PhotoToVideoFitMode,
   type Transform2D,
 } from '@core/document/types';
+import {
+  CROP_ASPECT_PRESETS,
+  isLayerCropped,
+} from '@core/geometry/crop';
+import { getPolygonBounds } from '@core/geometry/polygon';
 import { computeRgbaHistogram, isNeutralCurves } from '@core/imaging/curves';
 import {
   isNeutralColorGrading,
@@ -40,6 +63,7 @@ import {
   isLayerAnimatedInVideo,
   resolveClipBaseVideoTransform,
 } from '@core/timeline/evaluator';
+import { toEvenDimension } from '@core/timeline/timebase';
 import { CurvesEditor } from '@ui/components/CurvesEditor';
 import {
   ColorGradingWidget,
@@ -49,6 +73,7 @@ import { MaskingPanel } from '@ui/components/MaskingPanel';
 import { MotionInspector } from '@ui/components/MotionInspector';
 import { SchemaParamControls } from '@ui/components/SchemaParamControls';
 import { StudioSlider } from '@ui/components/StudioSlider';
+import { SEQUENCE_ASPECT_PRESETS } from '@ui/timeline/TransportBar';
 import { TOOL_ICON_MAP } from '@ui/toolbar/ToolRail';
 import {
   isCuttingToolId,
@@ -133,6 +158,8 @@ export const InspectorPanel: React.FC = () => {
   const activeToolId = useEditorStore((s) => s.activeToolId);
   const toolParamsById = useEditorStore((s) => s.toolParamsById);
   const inspectorTab = useEditorStore((s) => s.inspectorTab);
+  const activeCropSession = useEditorStore((s) => s.activeCropSession);
+  const compareOriginalLayerId = useEditorStore((s) => s.compareOriginalLayerId);
   const activeMaskTarget = useEditorStore((s) => s.activeMaskTarget);
   const fragmentCache = useEditorStore((s) => s.fragmentCache);
   const assets = useEditorStore((s) => s.assets);
@@ -146,6 +173,21 @@ export const InspectorPanel: React.FC = () => {
     (s) => s.updateVideoTransformInteractive
   );
   const flipSelectedLayers = useEditorStore((s) => s.flipSelectedLayers);
+  const rotateSelectedLayers90 = useEditorStore((s) => s.rotateSelectedLayers90);
+  const alignSelectedLayersToFrame = useEditorStore((s) => s.alignSelectedLayersToFrame);
+  const fitSelectedLayersToFrame = useEditorStore((s) => s.fitSelectedLayersToFrame);
+  const setLayerTargetDimension = useEditorStore((s) => s.setLayerTargetDimension);
+  const beginCropSession = useEditorStore((s) => s.beginCropSession);
+  const updateCropSessionRect = useEditorStore((s) => s.updateCropSessionRect);
+  const setCropAspectPreset = useEditorStore((s) => s.setCropAspectPreset);
+  const setCropStraightenDeg = useEditorStore((s) => s.setCropStraightenDeg);
+  const setCropUseCleanEdge = useEditorStore((s) => s.setCropUseCleanEdge);
+  const commitCropSession = useEditorStore((s) => s.commitCropSession);
+  const cancelCropSession = useEditorStore((s) => s.cancelCropSession);
+  const resetLayerCrop = useEditorStore((s) => s.resetLayerCrop);
+  const autoEnhanceLayer = useEditorStore((s) => s.autoEnhanceLayer);
+  const resetLayerDevelop = useEditorStore((s) => s.resetLayerDevelop);
+  const setCompareOriginalLayerId = useEditorStore((s) => s.setCompareOriginalLayerId);
   const setLayerEdgeStyle = useEditorStore((s) => s.setLayerEdgeStyle);
   const setLayerEdgeParam = useEditorStore((s) => s.setLayerEdgeParam);
   const rerollLayerEdgeSeed = useEditorStore((s) => s.rerollLayerEdgeSeed);
@@ -159,6 +201,14 @@ export const InspectorPanel: React.FC = () => {
   const setCanvasDimensions = useEditorStore((s) => s.setCanvasDimensions);
   const setCanvasBackgroundPlugin = useEditorStore((s) => s.setCanvasBackgroundPlugin);
   const setCanvasBackgroundParam = useEditorStore((s) => s.setCanvasBackgroundParam);
+  const updateSequenceSettings = useEditorStore((s) => s.updateSequenceSettings);
+  const syncAllClipsFromPhoto = useEditorStore((s) => s.syncAllClipsFromPhoto);
+
+  const [lockSizeAspect, setLockSizeAspect] = useState(true);
+  const [customPhotoW, setCustomPhotoW] = useState<string | null>(null);
+  const [customPhotoH, setCustomPhotoH] = useState<string | null>(null);
+  const [customSeqW, setCustomSeqW] = useState<string | null>(null);
+  const [customSeqH, setCustomSeqH] = useState<string | null>(null);
 
   // All 6 Develop modules open cleanly and scroll naturally; user can collapse/expand freely
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -305,6 +355,7 @@ export const InspectorPanel: React.FC = () => {
     Math.abs(dev.temperature) >= 0.5 ||
     Math.abs(dev.tint) >= 0.5 ||
     Math.abs(dev.exposure) >= 0.01 ||
+    Math.abs(dev.brightness) >= 0.5 ||
     Math.abs(dev.contrast) >= 0.5 ||
     Math.abs(dev.highlights) >= 0.5 ||
     Math.abs(dev.shadows) >= 0.5 ||
@@ -329,6 +380,7 @@ export const InspectorPanel: React.FC = () => {
       | 'temperature'
       | 'tint'
       | 'exposure'
+      | 'brightness'
       | 'contrast'
       | 'highlights'
       | 'shadows'
@@ -375,6 +427,39 @@ export const InspectorPanel: React.FC = () => {
     );
   };
 
+  const selectedPolyBounds = selectedLayer ? getPolygonBounds(selectedLayer.mask) : null;
+  const renderedWidthPx =
+    selectedPolyBounds && activeTransform
+      ? Math.max(1, Math.round(selectedPolyBounds.width * activeTransform.scaleX))
+      : 0;
+  const renderedHeightPx =
+    selectedPolyBounds && activeTransform
+      ? Math.max(1, Math.round(selectedPolyBounds.height * activeTransform.scaleY))
+      : 0;
+  const selectedAssetDims = selectedLayer
+    ? {
+        w:
+          doc.assets[selectedLayer.assetId]?.width ??
+          assets.get(selectedLayer.assetId)?.width ??
+          0,
+        h:
+          doc.assets[selectedLayer.assetId]?.height ??
+          assets.get(selectedLayer.assetId)?.height ??
+          0,
+      }
+    : null;
+  const isSelectedCropped =
+    selectedLayer && selectedAssetDims && selectedAssetDims.w > 0 && selectedAssetDims.h > 0
+      ? isLayerCropped(selectedLayer, selectedAssetDims.w, selectedAssetDims.h)
+      : false;
+  const isComparingOriginal = Boolean(
+    selectedLayer && compareOriginalLayerId === selectedLayer.id
+  );
+  const tl = doc.timeline;
+  const detachedClipCount = tl
+    ? tl.videoClips.filter((c) => !c.syncTransformWithPhoto).length
+    : 0;
+
   return (
     <div className="figma-inspector-root">
       {/* STICKY HEADER: Selection Info & Mode Switcher (Never scrolls out of view!) */}
@@ -390,19 +475,49 @@ export const InspectorPanel: React.FC = () => {
               />
               <button
                 type="button"
-                className="icon-toggle"
-                title="Flip Horizontal"
-                onClick={() => flipSelectedLayers('x')}
+                className={`icon-toggle ${activeCropSession?.layerId === selectedLayer.id ? 'active' : ''}`}
+                aria-label="Crop and Straighten Photo"
+                aria-pressed={activeCropSession?.layerId === selectedLayer.id}
+                title="Crop & Straighten Photo (K)"
+                onClick={() => beginCropSession(selectedLayer.id)}
               >
-                <FlipHorizontal2 size={14} />
+                <Crop size={14} aria-hidden="true" />
               </button>
               <button
                 type="button"
                 className="icon-toggle"
+                aria-label="Rotate 90 degrees counter-clockwise"
+                title="Rotate 90° CCW"
+                onClick={() => rotateSelectedLayers90('ccw')}
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Rotate 90 degrees clockwise"
+                title="Rotate 90° CW"
+                onClick={() => rotateSelectedLayers90('cw')}
+              >
+                <RotateCw size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Flip Horizontal"
+                title="Flip Horizontal"
+                onClick={() => flipSelectedLayers('x')}
+              >
+                <FlipHorizontal2 size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Flip Vertical"
                 title="Flip Vertical"
                 onClick={() => flipSelectedLayers('y')}
               >
-                <FlipVertical2 size={14} />
+                <FlipVertical2 size={14} aria-hidden="true" />
               </button>
             </div>
 
@@ -415,6 +530,7 @@ export const InspectorPanel: React.FC = () => {
                 <span className="metric-tag">X</span>
                 <input
                   type="number"
+                  aria-label={workspaceMode === 'video' ? 'Video Frame X Position' : 'X Position'}
                   value={Math.round(activeTransform.x)}
                   onChange={(e) =>
                     applyMetricTransformUpdate(
@@ -434,6 +550,7 @@ export const InspectorPanel: React.FC = () => {
                 <span className="metric-tag">Y</span>
                 <input
                   type="number"
+                  aria-label={workspaceMode === 'video' ? 'Video Frame Y Position' : 'Y Position'}
                   value={Math.round(activeTransform.y)}
                   onChange={(e) =>
                     applyMetricTransformUpdate(
@@ -450,6 +567,7 @@ export const InspectorPanel: React.FC = () => {
                 <span className="metric-tag">S</span>
                 <input
                   type="number"
+                  aria-label="Uniform Scale Percentage"
                   min={5}
                   max={1000}
                   value={Math.round(activeTransform.scaleX * 100)}
@@ -470,7 +588,9 @@ export const InspectorPanel: React.FC = () => {
                 <span className="metric-tag">∠</span>
                 <input
                   type="number"
-                  value={Math.round((activeTransform.rotation * 180) / Math.PI)}
+                  aria-label="Rotation Angle in Degrees"
+                  step={0.5}
+                  value={Math.round(((activeTransform.rotation * 180) / Math.PI) * 10) / 10}
                   onChange={(e) => {
                     const rad = ((Number(e.target.value) || 0) * Math.PI) / 180;
                     applyMetricTransformUpdate(
@@ -486,21 +606,25 @@ export const InspectorPanel: React.FC = () => {
             </div>
 
             {/* 4 Segmented Mode Tabs: Craft | Develop | Masks | Motion */}
-            <div className="inspector-tabs cols-4">
+            <div className="inspector-tabs cols-4" role="tablist" aria-label="Inspector Tabs">
               <button
                 type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'craft'}
                 className={`inspector-tab ${inspectorTab === 'craft' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('craft')}
               >
-                <Scissors size={12} />
+                <Scissors size={12} aria-hidden="true" />
                 <span>Craft</span>
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'develop'}
                 className={`inspector-tab ${inspectorTab === 'develop' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('develop')}
               >
-                <Sliders size={12} />
+                <Sliders size={12} aria-hidden="true" />
                 <span>Develop</span>
                 {(isToneModified ||
                   isCurvesModified ||
@@ -511,18 +635,22 @@ export const InspectorPanel: React.FC = () => {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'masks'}
                 className={`inspector-tab ${inspectorTab === 'masks' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('masks')}
               >
-                <Layers size={12} />
+                <Layers size={12} aria-hidden="true" />
                 <span>Masks{maskCount > 0 ? ` (${maskCount})` : ''}</span>
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'motion'}
                 className={`inspector-tab ${inspectorTab === 'motion' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('motion')}
               >
-                <Clapperboard size={12} />
+                <Clapperboard size={12} aria-hidden="true" />
                 <span>Motion</span>
                 {isSelectedAnimated && <span className="mod-dot cyan" />}
               </button>
@@ -534,7 +662,11 @@ export const InspectorPanel: React.FC = () => {
           </div>
         ) : (
           <div className="sidebar-panel-header" style={{ padding: 0, border: 'none' }}>
-            <span>Page & Artboard Properties</span>
+            <span>
+              {workspaceMode === 'video'
+                ? 'Video Sequence & Framing'
+                : 'Page & Artboard Properties'}
+            </span>
           </div>
         )}
       </div>
@@ -542,6 +674,157 @@ export const InspectorPanel: React.FC = () => {
       {/* SCROLLABLE BODY: Pure block scroll container (display: block + overflow-y: auto) */}
       <div className="inspector-scroll-viewport">
         <div className="inspector-block-list">
+          {/* Interactive Crop & Straighten Precision Panel (full keyboard & numeric accessibility) */}
+          {activeCropSession && (
+            <div className="figma-section tool-section-crop" role="region" aria-label="Crop and Straighten Controls">
+              <div className="figma-section-title-row">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Crop size={13} color="#f59e0b" aria-hidden="true" />
+                  Crop & Straighten
+                </span>
+                <button
+                  type="button"
+                  className="mini-chip"
+                  title="Reset crop box to full original photo"
+                  onClick={() => resetLayerCrop(activeCropSession.layerId)}
+                >
+                  Reset
+                </button>
+              </div>
+
+              <div
+                className="crop-inspector-presets"
+                role="group"
+                aria-label="Crop aspect ratios"
+              >
+                {CROP_ASPECT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`mini-chip ${
+                      activeCropSession.aspectPreset === preset.id ? 'active' : ''
+                    }`}
+                    aria-pressed={activeCropSession.aspectPreset === preset.id}
+                    onClick={() => setCropAspectPreset(preset.id)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="figma-metrics-grid" style={{ marginTop: 8 }}>
+                <label className="metric-box" title="Crop Left X (source px)">
+                  <span className="metric-tag">X</span>
+                  <input
+                    type="number"
+                    aria-label="Crop X Offset in Source Pixels"
+                    min={0}
+                    max={Math.max(0, Math.round(activeCropSession.assetWidth - 16))}
+                    value={Math.round(activeCropSession.rect.x)}
+                    onChange={(e) =>
+                      updateCropSessionRect({
+                        ...activeCropSession.rect,
+                        x: Number(e.target.value) || 0,
+                      })
+                    }
+                  />
+                </label>
+                <label className="metric-box" title="Crop Top Y (source px)">
+                  <span className="metric-tag">Y</span>
+                  <input
+                    type="number"
+                    aria-label="Crop Y Offset in Source Pixels"
+                    min={0}
+                    max={Math.max(0, Math.round(activeCropSession.assetHeight - 16))}
+                    value={Math.round(activeCropSession.rect.y)}
+                    onChange={(e) =>
+                      updateCropSessionRect({
+                        ...activeCropSession.rect,
+                        y: Number(e.target.value) || 0,
+                      })
+                    }
+                  />
+                </label>
+                <label className="metric-box" title="Crop Width (source px)">
+                  <span className="metric-tag">W</span>
+                  <input
+                    type="number"
+                    aria-label="Crop Width in Source Pixels"
+                    min={16}
+                    max={activeCropSession.assetWidth}
+                    value={Math.round(activeCropSession.rect.width)}
+                    onChange={(e) =>
+                      updateCropSessionRect({
+                        ...activeCropSession.rect,
+                        width: Number(e.target.value) || 16,
+                      })
+                    }
+                  />
+                </label>
+                <label className="metric-box" title="Crop Height (source px)">
+                  <span className="metric-tag">H</span>
+                  <input
+                    type="number"
+                    aria-label="Crop Height in Source Pixels"
+                    min={16}
+                    max={activeCropSession.assetHeight}
+                    value={Math.round(activeCropSession.rect.height)}
+                    onChange={(e) =>
+                      updateCropSessionRect({
+                        ...activeCropSession.rect,
+                        height: Number(e.target.value) || 16,
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div style={{ marginTop: 8 }}>
+                <StudioSlider
+                  label="Straighten"
+                  value={activeCropSession.straightenDeg}
+                  min={-45}
+                  max={45}
+                  step={0.5}
+                  defaultValue={0}
+                  formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}°`}
+                  onChange={(v) => setCropStraightenDeg(v)}
+                  onReset={() => setCropStraightenDeg(0)}
+                />
+              </div>
+
+              <label className="crop-clean-edge-row">
+                <input
+                  type="checkbox"
+                  checked={activeCropSession.useCleanEdge}
+                  onChange={(e) => setCropUseCleanEdge(e.target.checked)}
+                />
+                <span>Use Clean Rectangular Edge (remove torn rim)</span>
+              </label>
+
+              <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1 }}
+                  onClick={cancelCropSession}
+                >
+                  <X size={12} aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ flex: 1 }}
+                  onClick={commitCropSession}
+                >
+                  <Check size={12} aria-hidden="true" />
+                  <span>Apply Crop</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Active Tool Options (highlighted Cut Studio card or Select options) */}
           {activeTool &&
             !isMaskingToolId(activeTool.id) &&
@@ -576,7 +859,7 @@ export const InspectorPanel: React.FC = () => {
                           title={`${sub.name} (${sub.shortcut})`}
                           onClick={() => setActiveTool(sub.id)}
                         >
-                          <SubIcon size={11} />
+                          <SubIcon size={11} aria-hidden="true" />
                           <span>{sub.shortLabel}</span>
                         </button>
                       );
@@ -595,9 +878,216 @@ export const InspectorPanel: React.FC = () => {
 
           {selectedLayer ? (
             <>
-              {/* TAB 1: CRAFT & EDGE */}
+              {/* TAB 1: CRAFT, TRANSFORM, CROP & EDGE */}
               {inspectorTab === 'craft' && (
                 <>
+                  {/* Basic Photo Editing: Size, Crop, Align & Fit-to-Frame */}
+                  <div className="figma-section" role="region" aria-label="Crop, Size and Frame Alignment">
+                    <div className="figma-section-title-row">
+                      <span>Crop, Size & Align</span>
+                      <span className="inspector-mode-pill">
+                        {workspaceMode === 'video' ? 'Video Frame' : 'Artboard'}
+                      </span>
+                    </div>
+
+                    {/* Exact Rendered W x H with Aspect Lock */}
+                    <div className="size-dim-row">
+                      <label className="metric-box" title="Rendered Width (px)">
+                        <span className="metric-tag">W</span>
+                        <input
+                          type="number"
+                          aria-label="Rendered Width in Pixels"
+                          min={4}
+                          max={16384}
+                          value={renderedWidthPx}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (val >= 4) {
+                              setLayerTargetDimension(
+                                selectedLayer.id,
+                                'width',
+                                val,
+                                lockSizeAspect
+                              );
+                            }
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className={`icon-toggle ${lockSizeAspect ? 'active' : ''}`}
+                        aria-label={
+                          lockSizeAspect
+                            ? 'Unlock Width/Height Aspect Ratio'
+                            : 'Lock Width/Height Aspect Ratio'
+                        }
+                        aria-pressed={lockSizeAspect}
+                        title={lockSizeAspect ? 'Aspect Ratio Locked' : 'Aspect Ratio Unlocked'}
+                        onClick={() => setLockSizeAspect((v) => !v)}
+                      >
+                        {lockSizeAspect ? (
+                          <Link2 size={13} aria-hidden="true" />
+                        ) : (
+                          <Unlink2 size={13} aria-hidden="true" />
+                        )}
+                      </button>
+                      <label className="metric-box" title="Rendered Height (px)">
+                        <span className="metric-tag">H</span>
+                        <input
+                          type="number"
+                          aria-label="Rendered Height in Pixels"
+                          min={4}
+                          max={16384}
+                          value={renderedHeightPx}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (val >= 4) {
+                              setLayerTargetDimension(
+                                selectedLayer.id,
+                                'height',
+                                val,
+                                lockSizeAspect
+                              );
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    {/* 6-Button Align to Frame */}
+                    <div
+                      className="align-action-bar"
+                      role="group"
+                      aria-label="Align selected photo to frame"
+                    >
+                      <button
+                        type="button"
+                        className="icon-toggle"
+                        aria-label="Align Left"
+                        title="Align Left Edge"
+                        onClick={() => alignSelectedLayersToFrame('left')}
+                      >
+                        <AlignStartVertical size={13} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-toggle"
+                        aria-label="Align Center Horizontally"
+                        title="Center Horizontally"
+                        onClick={() => alignSelectedLayersToFrame('center-h')}
+                      >
+                        <AlignCenterVertical size={13} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-toggle"
+                        aria-label="Align Right"
+                        title="Align Right Edge"
+                        onClick={() => alignSelectedLayersToFrame('right')}
+                      >
+                        <AlignEndVertical size={13} aria-hidden="true" />
+                      </button>
+                      <span className="hud-sep" />
+                      <button
+                        type="button"
+                        className="icon-toggle"
+                        aria-label="Align Top"
+                        title="Align Top Edge"
+                        onClick={() => alignSelectedLayersToFrame('top')}
+                      >
+                        <AlignStartHorizontal size={13} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-toggle"
+                        aria-label="Align Center Vertically"
+                        title="Center Vertically"
+                        onClick={() => alignSelectedLayersToFrame('center-v')}
+                      >
+                        <AlignCenterHorizontal size={13} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-toggle"
+                        aria-label="Align Bottom"
+                        title="Align Bottom Edge"
+                        onClick={() => alignSelectedLayersToFrame('bottom')}
+                      >
+                        <AlignEndHorizontal size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    {/* Fit / Fill / 100% / Reset Transform */}
+                    <div
+                      className="fit-action-grid"
+                      role="group"
+                      aria-label="Fit and scale presets"
+                    >
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="Fit entire photo inside active frame"
+                        onClick={() => fitSelectedLayersToFrame('fit')}
+                      >
+                        <Minimize2 size={11} aria-hidden="true" />
+                        <span>Fit</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="Fill active frame edge-to-edge"
+                        onClick={() => fitSelectedLayersToFrame('fill')}
+                      >
+                        <Maximize2 size={11} aria-hidden="true" />
+                        <span>Fill</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="Set scale to 100% native pixels"
+                        onClick={() => fitSelectedLayersToFrame('actual-size')}
+                      >
+                        <span>100%</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="Center and reset rotation, flip & scale"
+                        onClick={() => fitSelectedLayersToFrame('reset')}
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Reset</span>
+                      </button>
+                    </div>
+
+                    {/* Quick Crop & Restore Original Crop */}
+                    <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${
+                          activeCropSession?.layerId === selectedLayer.id ? 'btn-primary' : ''
+                        }`}
+                        style={{ flex: 1 }}
+                        title="Open interactive non-destructive Crop & Straighten (K)"
+                        onClick={() => beginCropSession(selectedLayer.id)}
+                      >
+                        <Crop size={12} aria-hidden="true" />
+                        <span>Crop & Straighten</span>
+                      </button>
+                      {isSelectedCropped && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="Non-destructively restore original full uncropped photo"
+                          onClick={() => resetLayerCrop(selectedLayer.id)}
+                        >
+                          <RotateCcw size={11} aria-hidden="true" />
+                          <span>Reset Crop</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
                   <div className="figma-section">
                     <div className="figma-section-title-row">
                       <span>Craft Edge Style</span>
@@ -607,7 +1097,7 @@ export const InspectorPanel: React.FC = () => {
                         title="Generate a new random paper-tear variation"
                         onClick={() => rerollLayerEdgeSeed(selectedLayer.id)}
                       >
-                        <Dices size={13} />
+                        <Dices size={13} aria-hidden="true" />
                         <span>Re-roll</span>
                       </button>
                     </div>
@@ -825,6 +1315,46 @@ export const InspectorPanel: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Quick Basic Photo Actions: Auto Enhance, Before/After Compare, Reset All */}
+                  <div
+                    className="develop-quick-actions"
+                    role="toolbar"
+                    aria-label="Quick Develop actions"
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Automatically balance exposure, contrast, highlights, shadows & vibrance"
+                      onClick={() => autoEnhanceLayer(selectedLayer.id)}
+                    >
+                      <Wand2 size={12} aria-hidden="true" />
+                      <span>Auto</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${isComparingOriginal ? 'btn-primary' : ''}`}
+                      aria-pressed={isComparingOriginal}
+                      title="Toggle Before / After comparison against ungraded photo"
+                      onClick={() =>
+                        setCompareOriginalLayerId(
+                          isComparingOriginal ? null : selectedLayer.id
+                        )
+                      }
+                    >
+                      <Eye size={12} aria-hidden="true" />
+                      <span>{isComparingOriginal ? 'Original' : 'Compare'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Reset all Develop adjustments to neutral"
+                      onClick={() => resetLayerDevelop(selectedLayer.id)}
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>Reset All</span>
+                    </button>
+                  </div>
+
                   {/* 1. Basic Tone & WB */}
                   <CollapsibleCard
                     title="Basic Tone & WB"
@@ -857,6 +1387,7 @@ export const InspectorPanel: React.FC = () => {
                       <span className="figma-field-label">Creative Profile</span>
                       <select
                         className="figma-select"
+                        aria-label="Creative Color Profile"
                         value={dev.preset}
                         onChange={(e) =>
                           updateActiveDevelop(
@@ -906,6 +1437,7 @@ export const InspectorPanel: React.FC = () => {
                       0.05,
                       (v) => `${v > 0 ? '+' : ''}${v.toFixed(2)} EV`
                     )}
+                    {renderDevelopSlider('brightness', 'Brightness', -100, 100, 1)}
                     {renderDevelopSlider('contrast', 'Contrast', -100, 100, 1)}
                     {renderDevelopSlider('highlights', 'Highlights', -100, 100, 1)}
                     {renderDevelopSlider('shadows', 'Shadows', -100, 100, 1)}
@@ -1146,37 +1678,382 @@ export const InspectorPanel: React.FC = () => {
             </>
           ) : selectedAudioClip ? (
             <MotionInspector />
+          ) : workspaceMode === 'video' && tl ? (
+            /* Video Sequence & Framing Settings (when no piece is selected in Video Mode) */
+            <>
+              <div className="figma-section" role="region" aria-label="Video Sequence Dimensions and Photo Framing">
+                <div className="figma-section-title-row">
+                  <span>Video Sequence Frame</span>
+                  <span className={`sync-status-pill ${tl.matchCanvasDimensions ? 'linked' : 'independent'}`}>
+                    {tl.matchCanvasDimensions ? (
+                      <>
+                        <Link2 size={10} aria-hidden="true" /> Match Photo
+                      </>
+                    ) : (
+                      'Custom'
+                    )}
+                  </span>
+                </div>
+
+                {(() => {
+                  const evenPhotoW = toEvenDimension(doc.canvas.width);
+                  const evenPhotoH = toEvenDimension(doc.canvas.height);
+                  const matchedSeq = SEQUENCE_ASPECT_PRESETS.find(
+                    (p) => p.w === tl.width && p.h === tl.height
+                  );
+                  const selectVal = tl.matchCanvasDimensions
+                    ? 'match-photo'
+                    : matchedSeq
+                      ? matchedSeq.id
+                      : 'custom';
+                  const dimsDifferFromPhoto =
+                    tl.width !== doc.canvas.width || tl.height !== doc.canvas.height;
+                  const fitMode: PhotoToVideoFitMode = tl.photoFitMode ?? 'contain';
+
+                  const commitSeqDims = (rawW: string | null, rawH: string | null) => {
+                    const parsedW = rawW !== null ? Number(rawW) : tl.width;
+                    const parsedH = rawH !== null ? Number(rawH) : tl.height;
+                    if (
+                      Number.isFinite(parsedW) &&
+                      Number.isFinite(parsedH) &&
+                      parsedW >= 64 &&
+                      parsedH >= 64
+                    ) {
+                      const nextW = toEvenDimension(parsedW);
+                      const nextH = toEvenDimension(parsedH);
+                      if (nextW !== tl.width || nextH !== tl.height || tl.matchCanvasDimensions) {
+                        updateSequenceSettings({
+                          width: nextW,
+                          height: nextH,
+                          matchCanvasDimensions: false,
+                        });
+                      }
+                    }
+                    setCustomSeqW(null);
+                    setCustomSeqH(null);
+                  };
+
+                  return (
+                    <>
+                      <div className="figma-select-group">
+                        <span className="figma-field-label">
+                          Resolution ({tl.width} × {tl.height})
+                        </span>
+                        <select
+                          className="figma-select"
+                          aria-label="Video Sequence Resolution Preset"
+                          value={selectVal}
+                          onChange={(e) => {
+                            if (e.target.value === 'match-photo') {
+                              updateSequenceSettings({ matchCanvasDimensions: true });
+                              return;
+                            }
+                            const found = SEQUENCE_ASPECT_PRESETS.find(
+                              (p) => p.id === e.target.value
+                            );
+                            if (found) {
+                              updateSequenceSettings({
+                                width: found.w,
+                                height: found.h,
+                                matchCanvasDimensions: false,
+                              });
+                            }
+                          }}
+                        >
+                          <option value="match-photo">
+                            Match Photo Artboard ({evenPhotoW}×{evenPhotoH})
+                          </option>
+                          {SEQUENCE_ASPECT_PRESETS.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                            </option>
+                          ))}
+                          {!tl.matchCanvasDimensions && !matchedSeq && (
+                            <option value="custom">
+                              Custom ({tl.width}×{tl.height})
+                            </option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="custom-dim-grid" style={{ marginTop: 8 }}>
+                        <label className="metric-box" title="Custom Sequence Width (even px, 64–4096)">
+                          <span className="metric-tag">W</span>
+                          <input
+                            type="number"
+                            aria-label="Video Sequence Width in Pixels"
+                            min={64}
+                            max={4096}
+                            step={2}
+                            value={customSeqW ?? String(tl.width)}
+                            onFocus={() => setCustomSeqW(String(tl.width))}
+                            onChange={(e) => setCustomSeqW(e.target.value)}
+                            onBlur={() => commitSeqDims(customSeqW, null)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                              else if (e.key === 'Escape') {
+                                setCustomSeqW(null);
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
+                          />
+                        </label>
+                        <label className="metric-box" title="Custom Sequence Height (even px, 64–4096)">
+                          <span className="metric-tag">H</span>
+                          <input
+                            type="number"
+                            aria-label="Video Sequence Height in Pixels"
+                            min={64}
+                            max={4096}
+                            step={2}
+                            value={customSeqH ?? String(tl.height)}
+                            onFocus={() => setCustomSeqH(String(tl.height))}
+                            onChange={(e) => setCustomSeqH(e.target.value)}
+                            onBlur={() => commitSeqDims(null, customSeqH)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                              else if (e.key === 'Escape') {
+                                setCustomSeqH(null);
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      {dimsDifferFromPhoto && (
+                        <div style={{ marginTop: 10 }}>
+                          <span className="figma-field-label" style={{ display: 'block', marginBottom: 5 }}>
+                            Photo → Video Framing Mode
+                          </span>
+                          <div
+                            className="seg-pill-bar cols-3"
+                            role="radiogroup"
+                            aria-label="Photo to Video Framing Mode"
+                          >
+                            {(
+                              [
+                                {
+                                  id: 'contain',
+                                  label: 'Fit',
+                                  tip: 'Scale entire Photo layout inside Video frame (zero cropping)',
+                                },
+                                {
+                                  id: 'cover',
+                                  label: 'Fill',
+                                  tip: 'Fill Video frame edge-to-edge (overflow stays on pasteboard)',
+                                },
+                                {
+                                  id: 'native',
+                                  label: '1:1 px',
+                                  tip: 'Keep raw unscaled Photo pixel sizes centered',
+                                },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={fitMode === opt.id}
+                                title={opt.tip}
+                                className={`seg-pill ${fitMode === opt.id ? 'active' : ''}`}
+                                onClick={() =>
+                                  updateSequenceSettings({ photoFitMode: opt.id })
+                                }
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
+                        {!tl.matchCanvasDimensions && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ flex: 1 }}
+                            title="Lock Video Sequence dimensions to match Photo Artboard"
+                            onClick={() =>
+                              updateSequenceSettings({ matchCanvasDimensions: true })
+                            }
+                          >
+                            <Link2 size={11} aria-hidden="true" />
+                            <span>Match Photo</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ flex: 1 }}
+                          disabled={tl.videoClips.length === 0}
+                          title="Re-link all Video clips back to their Photo Studio positions & scales (Undoable)"
+                          onClick={syncAllClipsFromPhoto}
+                        >
+                          <RefreshCw size={11} aria-hidden="true" />
+                          <span>
+                            Sync All{detachedClipCount > 0 ? ` (${detachedClipCount})` : ''}
+                          </span>
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
+              <div className="figma-section">
+                <div className="figma-section-title-row">
+                  <span>Backdrop Material</span>
+                </div>
+                <div className="figma-select-group">
+                  <select
+                    className="figma-select"
+                    aria-label="Backdrop Material"
+                    value={doc.canvas.background.pluginId}
+                    onChange={(e) => setCanvasBackgroundPlugin(e.target.value)}
+                  >
+                    {backgrounds.map((bg) => (
+                      <option key={bg.id} value={bg.id}>
+                        {bg.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <SchemaParamControls
+                    schema={activeBgPlugin.paramsSchema}
+                    values={doc.canvas.background.params}
+                    coalescePrefix="canvasBg"
+                    onChange={(key, val, cKey) =>
+                      setCanvasBackgroundParam(key, val, cKey)
+                    }
+                  />
+                </div>
+              </div>
+            </>
           ) : (
-            /* Canvas Artboard & Background Settings (when no piece is selected) */
-            <div className="figma-section">
+            /* Photo Artboard & Background Settings (when no piece is selected in Photo Mode) */
+            <div className="figma-section" role="region" aria-label="Artboard and Surface Settings">
               <div className="figma-section-title-row">
                 <span>Artboard & Surface</span>
+                {tl?.matchCanvasDimensions && (
+                  <span
+                    className="sync-status-pill linked"
+                    title="Video Sequence dimensions automatically match this Photo Artboard"
+                  >
+                    <Link2 size={10} aria-hidden="true" /> Video Linked
+                  </span>
+                )}
               </div>
 
-              <div className="figma-select-group">
-                <span className="figma-field-label">
-                  Dimensions ({doc.canvas.width} × {doc.canvas.height})
-                </span>
-                <select
-                  className="figma-select"
-                  value={`${doc.canvas.width}x${doc.canvas.height}`}
-                  onChange={(e) => {
-                    const [w, h] = e.target.value.split('x').map(Number);
-                    if (w && h) setCanvasDimensions(w, h);
-                  }}
-                >
-                  {CANVAS_PRESETS.map((p) => (
-                    <option key={`${p.w}x${p.h}`} value={`${p.w}x${p.h}`}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {(() => {
+                const matchedCanvas = CANVAS_PRESETS.find(
+                  (p) => p.w === doc.canvas.width && p.h === doc.canvas.height
+                );
+                const commitPhotoDims = (rawW: string | null, rawH: string | null) => {
+                  const parsedW = rawW !== null ? Number(rawW) : doc.canvas.width;
+                  const parsedH = rawH !== null ? Number(rawH) : doc.canvas.height;
+                  if (
+                    Number.isFinite(parsedW) &&
+                    Number.isFinite(parsedH) &&
+                    parsedW >= 320 &&
+                    parsedH >= 320
+                  ) {
+                    const nextW = Math.min(4096, Math.max(320, Math.round(parsedW)));
+                    const nextH = Math.min(4096, Math.max(320, Math.round(parsedH)));
+                    if (nextW !== doc.canvas.width || nextH !== doc.canvas.height) {
+                      setCanvasDimensions(nextW, nextH);
+                    }
+                  }
+                  setCustomPhotoW(null);
+                  setCustomPhotoH(null);
+                };
 
-              <div className="figma-select-group" style={{ marginTop: 8 }}>
+                return (
+                  <>
+                    <div className="figma-select-group">
+                      <span className="figma-field-label">
+                        Dimensions ({doc.canvas.width} × {doc.canvas.height})
+                      </span>
+                      <select
+                        className="figma-select"
+                        aria-label="Photo Artboard Dimension Preset"
+                        value={
+                          matchedCanvas
+                            ? `${matchedCanvas.w}x${matchedCanvas.h}`
+                            : 'custom'
+                        }
+                        onChange={(e) => {
+                          if (e.target.value === 'custom') return;
+                          const [w, h] = e.target.value.split('x').map(Number);
+                          if (w && h) setCanvasDimensions(w, h);
+                        }}
+                      >
+                        {CANVAS_PRESETS.map((p) => (
+                          <option key={`${p.w}x${p.h}`} value={`${p.w}x${p.h}`}>
+                            {p.label}
+                          </option>
+                        ))}
+                        {!matchedCanvas && (
+                          <option value="custom">
+                            Custom ({doc.canvas.width}×{doc.canvas.height})
+                          </option>
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="custom-dim-grid" style={{ marginTop: 8 }}>
+                      <label className="metric-box" title="Custom Artboard Width (320–4096 px)">
+                        <span className="metric-tag">W</span>
+                        <input
+                          type="number"
+                          aria-label="Photo Artboard Width in Pixels"
+                          min={320}
+                          max={4096}
+                          value={customPhotoW ?? String(doc.canvas.width)}
+                          onFocus={() => setCustomPhotoW(String(doc.canvas.width))}
+                          onChange={(e) => setCustomPhotoW(e.target.value)}
+                          onBlur={() => commitPhotoDims(customPhotoW, null)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                            else if (e.key === 'Escape') {
+                              setCustomPhotoW(null);
+                              (e.target as HTMLInputElement).blur();
+                            }
+                          }}
+                        />
+                      </label>
+                      <label className="metric-box" title="Custom Artboard Height (320–4096 px)">
+                        <span className="metric-tag">H</span>
+                        <input
+                          type="number"
+                          aria-label="Photo Artboard Height in Pixels"
+                          min={320}
+                          max={4096}
+                          value={customPhotoH ?? String(doc.canvas.height)}
+                          onFocus={() => setCustomPhotoH(String(doc.canvas.height))}
+                          onChange={(e) => setCustomPhotoH(e.target.value)}
+                          onBlur={() => commitPhotoDims(null, customPhotoH)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                            else if (e.key === 'Escape') {
+                              setCustomPhotoH(null);
+                              (e.target as HTMLInputElement).blur();
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </>
+                );
+              })()}
+
+              <div className="figma-select-group" style={{ marginTop: 10 }}>
                 <span className="figma-field-label">Backdrop Material</span>
                 <select
                   className="figma-select"
+                  aria-label="Backdrop Material"
                   value={doc.canvas.background.pluginId}
                   onChange={(e) => setCanvasBackgroundPlugin(e.target.value)}
                 >
