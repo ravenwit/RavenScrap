@@ -93,6 +93,16 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
       { keys: ['Cmd / Ctrl', 'Z'], action: 'Undo' },
       { keys: ['Cmd / Ctrl', 'Shift', 'Z'], action: 'Redo', detail: 'Also Cmd/Ctrl + Y' },
       { keys: ['Cmd / Ctrl', 'D'], action: 'Duplicate Selected Layer' },
+      {
+        keys: ['Cmd / Ctrl', 'Shift', 'E'],
+        action: 'Snap Artboard / Video Frame to Layer',
+        detail: 'Photo: 1:1 Artboard Snap · Video: Fixed-Duration Freeze Clip',
+      },
+      {
+        keys: ['Cmd / Ctrl', 'Alt / Opt', 'Shift', 'E'],
+        action: 'Snap Visible Layers Only (Transparent PNG)',
+        detail: 'Omits backdrop surface for instant transparent cutout layers',
+      },
       { keys: ['Cmd / Ctrl', '\\'], action: 'Toggle Sidebars (Focus Mode)' },
       { keys: ['?'], action: 'Toggle This Shortcuts Guide', detail: 'Esc to close' },
     ],

@@ -98,6 +98,7 @@ export const CanvasWorkspace: React.FC = () => {
   const workspaceMode = useEditorStore((s) => s.workspaceMode);
   const playheadTick = useEditorStore((s) => s.playheadTick);
   const isPlaying = useEditorStore((s) => s.isPlaying);
+  const lastSnapshotFlashAt = useEditorStore((s) => s.lastSnapshotFlashAt);
   const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
   const videoRenderTick = useEditorStore((s) => s.videoRenderTick);
   const missingMediaAssetIds = useEditorStore((s) => s.missingMediaAssetIds);
@@ -423,6 +424,14 @@ export const CanvasWorkspace: React.FC = () => {
             <span>Relink Media</span>
           </button>
         </div>
+      )}
+
+      {lastSnapshotFlashAt > 0 && (
+        <div
+          key={lastSnapshotFlashAt}
+          className="snapshot-shutter-flash"
+          aria-hidden="true"
+        />
       )}
 
       {isDragOver && (

@@ -1266,8 +1266,267 @@ describe('Video Motion Studio Store End-to-End Integration', () => {
     );
   });
 
+  it('snaps Photo Artboard and Video Frames (fixed-duration clip & full still image) as new layers with atomic Undo/Redo', async () => {
+    const origDocument = globalThis.document;
+    const origImage = globalThis.Image;
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+
+    let blobCounter = 0;
+    const blobDimensions = new Map<string, { w: number; h: number }>();
+
+    class MockCanvas {
+      width = 0;
+      height = 0;
+      getContext() {
+        const self = this;
+        return {
+          canvas: self,
+          save() {},
+          restore() {},
+          scale() {},
+          translate() {},
+          rotate() {},
+          setTransform() {},
+          clearRect() {},
+          fillRect() {},
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          quadraticCurveTo() {},
+          bezierCurveTo() {},
+          arc() {},
+          rect() {},
+          closePath() {},
+          clip() {},
+          fill() {},
+          stroke() {},
+          setLineDash() {},
+          drawImage() {},
+          createPattern() {
+            return null;
+          },
+          createImageData(w: number, h: number) {
+            return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+          },
+          getImageData(_x: number, _y: number, w: number, h: number) {
+            return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+          },
+          putImageData() {},
+          fillStyle: '#000',
+          strokeStyle: '#000',
+          lineWidth: 1,
+          lineJoin: 'round',
+          lineCap: 'round',
+          shadowColor: 'transparent',
+          shadowBlur: 0,
+          shadowOffsetX: 0,
+          shadowOffsetY: 0,
+          filter: 'none',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+        };
+      }
+      toDataURL() {
+        return 'data:image/webp;base64,MOCK';
+      }
+      toBlob(cb: (b: Blob | null) => void, type = 'image/png') {
+        const payload = `SNAP_${this.width}x${this.height}_${++blobCounter}`;
+        const blob = new Blob([payload], { type });
+        cb(blob);
+      }
+    }
+
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement(tag: string) {
+        if (tag === 'canvas') return new MockCanvas();
+        throw new Error(`Unexpected tag: ${tag}`);
+      },
+    };
+
+    const urlToBlob = new Map<string, Blob>();
+    const revokedUrls: string[] = [];
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      const url = `blob:mock_${urlToBlob.size + 1}`;
+      urlToBlob.set(url, blob);
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revokedUrls.push(url);
+    });
+
+    class MockImage {
+      decoding = 'async';
+      naturalWidth = 0;
+      naturalHeight = 0;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(val: string) {
+        const b = urlToBlob.get(val);
+        void b?.text().then((txt) => {
+          const m = /SNAP_(\d+)x(\d+)_/.exec(txt);
+          const dims = m ? { w: Number(m[1]), h: Number(m[2]) } : { w: 600, h: 400 };
+          blobDimensions.set(val, dims);
+          this.naturalWidth = dims.w;
+          this.naturalHeight = dims.h;
+          this.onload?.();
+        });
+      }
+    }
+    (globalThis as unknown as { Image: unknown }).Image = MockImage;
+
+    try {
+      const store = useEditorStore.getState();
+      const doc = useEditorStore.getState().document;
+      const mockRuntimeA = {
+        id: 'asset_a',
+        kind: 'image' as const,
+        blob: new Blob(['A']),
+        objectUrl: 'blob:a',
+        image: new MockCanvas() as unknown as HTMLImageElement,
+        posterCanvas: new MockCanvas() as unknown as HTMLCanvasElement,
+        width: 600,
+        height: 400,
+        thumbUrl: '',
+      };
+      useEditorStore.setState({
+        document: {
+          ...doc,
+          canvas: {
+            width: 1920,
+            height: 1440,
+            background: { pluginId: 'solid', params: { color: '#f2ede2' } },
+          },
+        },
+        assets: new Map([['asset_a', mockRuntimeA]]),
+        snapshotClipDurationSec: 3,
+        snapshotIncludeBackdrop: true,
+        lastSnapshotFlashAt: 0,
+      });
+
+      // 1. Photo Mode: Snap full artboard -> exact 1920x1440 layer added on top & selected
+      const photoSnap = await store.snapArtboardToLayer({ includeBackground: true });
+      expect(photoSnap).not.toBeNull();
+      expect(photoSnap!.width).toBe(1920);
+      expect(photoSnap!.height).toBe(1440);
+
+      let curState = useEditorStore.getState();
+      const topPhotoLayer = curState.document.layers[curState.document.layers.length - 1];
+      expect(topPhotoLayer.id).toBe(photoSnap!.layerId);
+      expect(topPhotoLayer.name).toBe('Snapshot 1');
+      expect(topPhotoLayer.edgeStyle.styleId).toBe('clean');
+      expect(topPhotoLayer.appearance.shadow.enabled).toBe(false);
+      expect(topPhotoLayer.appearance.paperGrain).toBe(0);
+      expect(topPhotoLayer.transform.scaleX).toBeCloseTo(1, 6);
+      expect(topPhotoLayer.transform.scaleY).toBeCloseTo(1, 6);
+      expect(curState.selectedLayerIds).toEqual([photoSnap!.layerId]);
+      expect(curState.lastSnapshotFlashAt).toBeGreaterThan(0);
+
+      // 2. Single Undo removes snapshot layer & clip atomically
+      store.undo();
+      expect(
+        useEditorStore.getState().document.layers.some((l) => l.id === photoSnap!.layerId)
+      ).toBe(false);
+
+      // 3. Guard: transparent backdrop + no visible layers returns null with warning toast
+      const emptyDoc = useEditorStore.getState().document;
+      useEditorStore.setState({
+        document: {
+          ...emptyDoc,
+          canvas: {
+            ...emptyDoc.canvas,
+            background: { pluginId: 'transparent', params: {} },
+          },
+          layers: emptyDoc.layers.map((l) => ({ ...l, visible: false })),
+        },
+        toasts: [],
+      });
+      const blankAttempt = await store.snapArtboardToLayer({ includeBackground: false });
+      expect(blankAttempt).toBeNull();
+      expect(useEditorStore.getState().toasts.some((t) => t.tone === 'warning')).toBe(true);
+
+      // Restore visibility & solid backdrop for Video Mode tests
+      useEditorStore.setState({
+        document: {
+          ...emptyDoc,
+          canvas: {
+            ...emptyDoc.canvas,
+            background: { pluginId: 'solid', params: { color: '#f2ede2' } },
+          },
+          layers: emptyDoc.layers.map((l) => ({ ...l, visible: true })),
+        },
+      });
+
+      // 4. Video Mode: mismatched 9:16 sequence (1080x1920) vs 4:3 Photo Artboard (1920x1440)
+      store.setWorkspaceMode('video');
+      store.updateSequenceSettings({
+        width: 1080,
+        height: 1920,
+        matchCanvasDimensions: false,
+      });
+      store.setSnapshotClipDurationSec(2.5);
+      store.setPlayheadTick(1200); // 00:02:00 at 30fps
+
+      // Snap fixed-duration 2.5s freeze clip at playhead
+      const clipSnap = await store.snapArtboardToLayer({
+        videoPlacement: 'clip',
+        includeBackground: true,
+      });
+      expect(clipSnap).not.toBeNull();
+      expect(clipSnap!.width).toBe(1080);
+      expect(clipSnap!.height).toBe(1920);
+
+      curState = useEditorStore.getState();
+      const clipLayer = curState.document.layers.find((l) => l.id === clipSnap!.layerId)!;
+      const freezeClip = curState.document.timeline!.videoClips.find(
+        (c) => c.id === clipSnap!.clipId
+      )!;
+      expect(clipLayer.name).toBe('Frame 00:02:00');
+      // Fixed duration = 2.5s * 600 = 1500 ticks -> [1200, 2700)
+      expect(freezeClip.inTick).toBe(1200);
+      expect(freezeClip.outTick).toBe(2700);
+      // Mismatched Video/Photo sizes -> detached exact 1:1 Video framing + contained Photo framing (scale 0.75)
+      expect(freezeClip.syncTransformWithPhoto).toBe(false);
+      expect(freezeClip.videoTransform?.x).toBeCloseTo(540, 5);
+      expect(freezeClip.videoTransform?.y).toBeCloseTo(960, 5);
+      expect(freezeClip.videoTransform?.scaleX).toBeCloseTo(1, 5);
+      expect(clipLayer.transform.scaleX).toBeCloseTo(0.75, 5);
+      expect(clipLayer.transform.scaleY).toBeCloseTo(0.75, 5);
+
+      // 5. Video Mode: Snap Still Image (full sequence [0, durationTicks])
+      const stillSnap = await store.snapArtboardToLayer({
+        videoPlacement: 'still',
+        includeBackground: false,
+      });
+      expect(stillSnap).not.toBeNull();
+      curState = useEditorStore.getState();
+      const stillLayer = curState.document.layers.find((l) => l.id === stillSnap!.layerId)!;
+      const stillClip = curState.document.timeline!.videoClips.find(
+        (c) => c.id === stillSnap!.clipId
+      )!;
+      expect(stillLayer.name).toBe('Still 00:02:00 (Layers)');
+      expect(stillClip.inTick).toBe(0);
+      expect(stillClip.outTick).toBe(curState.document.timeline!.durationTicks);
+
+      // Undo removes the still snap cleanly while keeping the freeze clip
+      store.undo();
+      expect(
+        useEditorStore.getState().document.layers.some((l) => l.id === stillSnap!.layerId)
+      ).toBe(false);
+      expect(
+        useEditorStore.getState().document.layers.some((l) => l.id === clipSnap!.layerId)
+      ).toBe(true);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+      (globalThis as unknown as { Image: unknown }).Image = origImage;
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+    }
+  });
+
   afterEach(() => {
     useEditorStore.getState().pause();
   });
 });
+
 

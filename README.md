@@ -1,4 +1,4 @@
-# RavenScrap v2
+# RavenScrap v2.1
 
 A local-first, offline-ready **Tactile Photo Collage & Premiere-Style Video Motion Studio** built for desktop browsers, **iPad Safari**, and **offline fullscreen PWA** installation. Tear and cut photos or video frames into procedural paper fragments, grade them with Lightroom-grade color tools and precision masks, animate everything on a multi-track Premiere Pro-style timeline with Bézier keyframes and rubberband audio curves, and export **4K stills** or **deterministic MP4 / WebM video**—100% locally in your browser with zero external APIs.
 
@@ -19,7 +19,17 @@ npm run dev
 
 ---
 
-## What's New in v2 — Premiere Pro Video Motion Studio
+## What's New in v2.1 — Artboard Snapshot, Framing Sync & Non-Destructive Crop
+
+- **Snap Artboard & Video Frame to New Layer (`Cmd/Ctrl+Shift+E`)**:
+  - **Photo Studio**: Flatten the current artboard at exact 1:1 native pixel resolution into a lossless PNG image asset and insert it on top of the layer stack—immediately tearable, maskable, color-gradable, and reversible in one Undo step. Use **Layers Only** (`Cmd/Ctrl+Alt+Shift+E` or `Alt+Click`) to stamp only visible layers onto pure transparent alpha without the backdrop.
+  - **Video Motion Studio**: Capture the exact evaluated playhead frame (honoring keyframes, transitions, stop-motion, and video frame seeking) either as a **fixed-duration Freeze Clip** (configurable `1s / 2s / 3s / 5s` or custom seconds placed at the playhead on the top video track) or as a **full Still Image Layer** across the sequence.
+- **Photo ↔ Video Framing Sync**: Match Video Sequence dimensions 1:1 to the Photo Artboard (`Match Photo`), choose `Fit / Fill / 1:1 px` proportional framing modes, or bulk re-sync detached clips in one click.
+- **Interactive Non-Destructive Crop & Straighten (`K`)**: Rule-of-thirds / horizon grid, aspect presets, straighten rotation, zero-jump pixel invariance, 90° rotate, frame alignment/fit, keyboard arrow nudging, and one-click Auto Enhance.
+
+---
+
+## Video Motion Studio (v2.0+)
 
 Switch seamlessly between **Photo Studio** and **Video Motion** from the top workspace switcher—your torn-paper scraps, develop color grades, and masks stay live-synced across both modes.
 

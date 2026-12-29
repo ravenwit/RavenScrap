@@ -6,6 +6,7 @@ import {
   AlignEndVertical,
   AlignStartHorizontal,
   AlignStartVertical,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,7 @@ import {
   Eye,
   FlipHorizontal2,
   FlipVertical2,
+  Image as ImageIcon,
   Layers,
   Link2,
   Maximize2,
@@ -203,12 +205,19 @@ export const InspectorPanel: React.FC = () => {
   const setCanvasBackgroundParam = useEditorStore((s) => s.setCanvasBackgroundParam);
   const updateSequenceSettings = useEditorStore((s) => s.updateSequenceSettings);
   const syncAllClipsFromPhoto = useEditorStore((s) => s.syncAllClipsFromPhoto);
+  const isBusy = useEditorStore((s) => s.isBusy);
+  const snapshotClipDurationSec = useEditorStore((s) => s.snapshotClipDurationSec);
+  const snapshotIncludeBackdrop = useEditorStore((s) => s.snapshotIncludeBackdrop);
+  const setSnapshotClipDurationSec = useEditorStore((s) => s.setSnapshotClipDurationSec);
+  const setSnapshotIncludeBackdrop = useEditorStore((s) => s.setSnapshotIncludeBackdrop);
+  const snapArtboardToLayer = useEditorStore((s) => s.snapArtboardToLayer);
 
   const [lockSizeAspect, setLockSizeAspect] = useState(true);
   const [customPhotoW, setCustomPhotoW] = useState<string | null>(null);
   const [customPhotoH, setCustomPhotoH] = useState<string | null>(null);
   const [customSeqW, setCustomSeqW] = useState<string | null>(null);
   const [customSeqH, setCustomSeqH] = useState<string | null>(null);
+  const [snapDurDraft, setSnapDurDraft] = useState<string | null>(null);
 
   // All 6 Develop modules open cleanly and scroll naturally; user can collapse/expand freely
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -1931,151 +1940,295 @@ export const InspectorPanel: React.FC = () => {
                   />
                 </div>
               </div>
+
+              <div className="figma-section" role="region" aria-label="Frame Snapshot Controls">
+                <div className="figma-section-title-row">
+                  <span>Frame Snapshot</span>
+                  <span className="mini-chip">Playhead</span>
+                </div>
+
+                <div style={{ marginTop: 4 }}>
+                  <span className="figma-field-label">Freeze Clip Duration (sec)</span>
+                  <div className="snapshot-dur-pills">
+                    {[1, 2, 3, 5].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        className={`mini-chip ${
+                          Math.abs(snapshotClipDurationSec - sec) < 0.05 ? 'active' : ''
+                        }`}
+                        aria-pressed={Math.abs(snapshotClipDurationSec - sec) < 0.05}
+                        onClick={() => setSnapshotClipDurationSec(sec)}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      className="snapshot-dur-input"
+                      aria-label="Custom Freeze Clip Duration in Seconds"
+                      title="Custom Freeze Clip Duration (0.1–600 sec)"
+                      min={0.1}
+                      max={600}
+                      step={0.5}
+                      value={snapDurDraft ?? String(snapshotClipDurationSec)}
+                      onFocus={() => setSnapDurDraft(String(snapshotClipDurationSec))}
+                      onChange={(e) => setSnapDurDraft(e.target.value)}
+                      onBlur={() => {
+                        if (snapDurDraft !== null) {
+                          const parsed = Number(snapDurDraft);
+                          if (Number.isFinite(parsed) && parsed > 0) {
+                            setSnapshotClipDurationSec(parsed);
+                          }
+                        }
+                        setSnapDurDraft(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                        else if (e.key === 'Escape') {
+                          setSnapDurDraft(null);
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="figma-field-row" style={{ marginTop: 10 }}>
+                  <span className="figma-field-label">Include Backdrop Surface</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={snapshotIncludeBackdrop}
+                    aria-label="Include Backdrop Surface in Snapshot"
+                    className={`figma-switch ${snapshotIncludeBackdrop ? 'on' : ''}`}
+                    onClick={() => setSnapshotIncludeBackdrop(!snapshotIncludeBackdrop)}
+                  >
+                    <span className="figma-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="snapshot-action-grid">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={isBusy}
+                    title={`Snap playhead frame as a ${snapshotClipDurationSec}s freeze-frame clip on top track (Cmd/Ctrl+Shift+E)`}
+                    onClick={() =>
+                      void snapArtboardToLayer({
+                        sourceMode: 'video',
+                        videoPlacement: 'clip',
+                        includeBackground: snapshotIncludeBackdrop,
+                      })
+                    }
+                  >
+                    <Camera size={12} aria-hidden="true" />
+                    <span>Snap Clip ({snapshotClipDurationSec}s)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={isBusy}
+                    title="Snap playhead frame as a full still image layer"
+                    onClick={() =>
+                      void snapArtboardToLayer({
+                        sourceMode: 'video',
+                        videoPlacement: 'still',
+                        includeBackground: snapshotIncludeBackdrop,
+                      })
+                    }
+                  >
+                    <ImageIcon size={12} aria-hidden="true" />
+                    <span>Snap Still Image</span>
+                  </button>
+                </div>
+              </div>
             </>
           ) : (
             /* Photo Artboard & Background Settings (when no piece is selected in Photo Mode) */
-            <div className="figma-section" role="region" aria-label="Artboard and Surface Settings">
-              <div className="figma-section-title-row">
-                <span>Artboard & Surface</span>
-                {tl?.matchCanvasDimensions && (
-                  <span
-                    className="sync-status-pill linked"
-                    title="Video Sequence dimensions automatically match this Photo Artboard"
-                  >
-                    <Link2 size={10} aria-hidden="true" /> Video Linked
-                  </span>
-                )}
-              </div>
+            <>
+              <div className="figma-section" role="region" aria-label="Artboard and Surface Settings">
+                <div className="figma-section-title-row">
+                  <span>Artboard & Surface</span>
+                  {tl?.matchCanvasDimensions && (
+                    <span
+                      className="sync-status-pill linked"
+                      title="Video Sequence dimensions automatically match this Photo Artboard"
+                    >
+                      <Link2 size={10} aria-hidden="true" /> Video Linked
+                    </span>
+                  )}
+                </div>
 
-              {(() => {
-                const matchedCanvas = CANVAS_PRESETS.find(
-                  (p) => p.w === doc.canvas.width && p.h === doc.canvas.height
-                );
-                const commitPhotoDims = (rawW: string | null, rawH: string | null) => {
-                  const parsedW = rawW !== null ? Number(rawW) : doc.canvas.width;
-                  const parsedH = rawH !== null ? Number(rawH) : doc.canvas.height;
-                  if (
-                    Number.isFinite(parsedW) &&
-                    Number.isFinite(parsedH) &&
-                    parsedW >= 320 &&
-                    parsedH >= 320
-                  ) {
-                    const nextW = Math.min(4096, Math.max(320, Math.round(parsedW)));
-                    const nextH = Math.min(4096, Math.max(320, Math.round(parsedH)));
-                    if (nextW !== doc.canvas.width || nextH !== doc.canvas.height) {
-                      setCanvasDimensions(nextW, nextH);
+                {(() => {
+                  const matchedCanvas = CANVAS_PRESETS.find(
+                    (p) => p.w === doc.canvas.width && p.h === doc.canvas.height
+                  );
+                  const commitPhotoDims = (rawW: string | null, rawH: string | null) => {
+                    const parsedW = rawW !== null ? Number(rawW) : doc.canvas.width;
+                    const parsedH = rawH !== null ? Number(rawH) : doc.canvas.height;
+                    if (
+                      Number.isFinite(parsedW) &&
+                      Number.isFinite(parsedH) &&
+                      parsedW >= 320 &&
+                      parsedH >= 320
+                    ) {
+                      const nextW = Math.min(4096, Math.max(320, Math.round(parsedW)));
+                      const nextH = Math.min(4096, Math.max(320, Math.round(parsedH)));
+                      if (nextW !== doc.canvas.width || nextH !== doc.canvas.height) {
+                        setCanvasDimensions(nextW, nextH);
+                      }
                     }
-                  }
-                  setCustomPhotoW(null);
-                  setCustomPhotoH(null);
-                };
+                    setCustomPhotoW(null);
+                    setCustomPhotoH(null);
+                  };
 
-                return (
-                  <>
-                    <div className="figma-select-group">
-                      <span className="figma-field-label">
-                        Dimensions ({doc.canvas.width} × {doc.canvas.height})
-                      </span>
-                      <select
-                        className="figma-select"
-                        aria-label="Photo Artboard Dimension Preset"
-                        value={
-                          matchedCanvas
-                            ? `${matchedCanvas.w}x${matchedCanvas.h}`
-                            : 'custom'
-                        }
-                        onChange={(e) => {
-                          if (e.target.value === 'custom') return;
-                          const [w, h] = e.target.value.split('x').map(Number);
-                          if (w && h) setCanvasDimensions(w, h);
-                        }}
-                      >
-                        {CANVAS_PRESETS.map((p) => (
-                          <option key={`${p.w}x${p.h}`} value={`${p.w}x${p.h}`}>
-                            {p.label}
-                          </option>
-                        ))}
-                        {!matchedCanvas && (
-                          <option value="custom">
-                            Custom ({doc.canvas.width}×{doc.canvas.height})
-                          </option>
-                        )}
-                      </select>
-                    </div>
-
-                    <div className="custom-dim-grid" style={{ marginTop: 8 }}>
-                      <label className="metric-box" title="Custom Artboard Width (320–4096 px)">
-                        <span className="metric-tag">W</span>
-                        <input
-                          type="number"
-                          aria-label="Photo Artboard Width in Pixels"
-                          min={320}
-                          max={4096}
-                          value={customPhotoW ?? String(doc.canvas.width)}
-                          onFocus={() => setCustomPhotoW(String(doc.canvas.width))}
-                          onChange={(e) => setCustomPhotoW(e.target.value)}
-                          onBlur={() => commitPhotoDims(customPhotoW, null)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                            else if (e.key === 'Escape') {
-                              setCustomPhotoW(null);
-                              (e.target as HTMLInputElement).blur();
-                            }
+                  return (
+                    <>
+                      <div className="figma-select-group">
+                        <span className="figma-field-label">
+                          Dimensions ({doc.canvas.width} × {doc.canvas.height})
+                        </span>
+                        <select
+                          className="figma-select"
+                          aria-label="Photo Artboard Dimension Preset"
+                          value={
+                            matchedCanvas
+                              ? `${matchedCanvas.w}x${matchedCanvas.h}`
+                              : 'custom'
+                          }
+                          onChange={(e) => {
+                            if (e.target.value === 'custom') return;
+                            const [w, h] = e.target.value.split('x').map(Number);
+                            if (w && h) setCanvasDimensions(w, h);
                           }}
-                        />
-                      </label>
-                      <label className="metric-box" title="Custom Artboard Height (320–4096 px)">
-                        <span className="metric-tag">H</span>
-                        <input
-                          type="number"
-                          aria-label="Photo Artboard Height in Pixels"
-                          min={320}
-                          max={4096}
-                          value={customPhotoH ?? String(doc.canvas.height)}
-                          onFocus={() => setCustomPhotoH(String(doc.canvas.height))}
-                          onChange={(e) => setCustomPhotoH(e.target.value)}
-                          onBlur={() => commitPhotoDims(null, customPhotoH)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                            else if (e.key === 'Escape') {
-                              setCustomPhotoH(null);
-                              (e.target as HTMLInputElement).blur();
-                            }
-                          }}
-                        />
-                      </label>
-                    </div>
-                  </>
-                );
-              })()}
+                        >
+                          {CANVAS_PRESETS.map((p) => (
+                            <option key={`${p.w}x${p.h}`} value={`${p.w}x${p.h}`}>
+                              {p.label}
+                            </option>
+                          ))}
+                          {!matchedCanvas && (
+                            <option value="custom">
+                              Custom ({doc.canvas.width}×{doc.canvas.height})
+                            </option>
+                          )}
+                        </select>
+                      </div>
 
-              <div className="figma-select-group" style={{ marginTop: 10 }}>
-                <span className="figma-field-label">Backdrop Material</span>
-                <select
-                  className="figma-select"
-                  aria-label="Backdrop Material"
-                  value={doc.canvas.background.pluginId}
-                  onChange={(e) => setCanvasBackgroundPlugin(e.target.value)}
-                >
-                  {backgrounds.map((bg) => (
-                    <option key={bg.id} value={bg.id}>
-                      {bg.name}
-                    </option>
-                  ))}
-                </select>
+                      <div className="custom-dim-grid" style={{ marginTop: 8 }}>
+                        <label className="metric-box" title="Custom Artboard Width (320–4096 px)">
+                          <span className="metric-tag">W</span>
+                          <input
+                            type="number"
+                            aria-label="Photo Artboard Width in Pixels"
+                            min={320}
+                            max={4096}
+                            value={customPhotoW ?? String(doc.canvas.width)}
+                            onFocus={() => setCustomPhotoW(String(doc.canvas.width))}
+                            onChange={(e) => setCustomPhotoW(e.target.value)}
+                            onBlur={() => commitPhotoDims(customPhotoW, null)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                              else if (e.key === 'Escape') {
+                                setCustomPhotoW(null);
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
+                          />
+                        </label>
+                        <label className="metric-box" title="Custom Artboard Height (320–4096 px)">
+                          <span className="metric-tag">H</span>
+                          <input
+                            type="number"
+                            aria-label="Photo Artboard Height in Pixels"
+                            min={320}
+                            max={4096}
+                            value={customPhotoH ?? String(doc.canvas.height)}
+                            onFocus={() => setCustomPhotoH(String(doc.canvas.height))}
+                            onChange={(e) => setCustomPhotoH(e.target.value)}
+                            onBlur={() => commitPhotoDims(null, customPhotoH)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                              else if (e.key === 'Escape') {
+                                setCustomPhotoH(null);
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </>
+                  );
+                })()}
+
+                <div className="figma-select-group" style={{ marginTop: 10 }}>
+                  <span className="figma-field-label">Backdrop Material</span>
+                  <select
+                    className="figma-select"
+                    aria-label="Backdrop Material"
+                    value={doc.canvas.background.pluginId}
+                    onChange={(e) => setCanvasBackgroundPlugin(e.target.value)}
+                  >
+                    {backgrounds.map((bg) => (
+                      <option key={bg.id} value={bg.id}>
+                        {bg.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div style={{ marginTop: 10 }}>
+                  <SchemaParamControls
+                    schema={activeBgPlugin.paramsSchema}
+                    values={doc.canvas.background.params}
+                    coalescePrefix="canvasBg"
+                    onChange={(key, val, cKey) =>
+                      setCanvasBackgroundParam(key, val, cKey)
+                    }
+                  />
+                </div>
               </div>
 
-              <div style={{ marginTop: 10 }}>
-                <SchemaParamControls
-                  schema={activeBgPlugin.paramsSchema}
-                  values={doc.canvas.background.params}
-                  coalescePrefix="canvasBg"
-                  onChange={(key, val, cKey) =>
-                    setCanvasBackgroundParam(key, val, cKey)
-                  }
-                />
+              <div className="figma-section" role="region" aria-label="Artboard Snapshot Controls">
+                <div className="figma-section-title-row">
+                  <span>Artboard Snapshot</span>
+                  <span className="mini-chip">1:1 PNG</span>
+                </div>
+                <div className="snapshot-action-grid">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={isBusy}
+                    title="Flatten the current artboard (including backdrop) into a new top image layer (Cmd/Ctrl+Shift+E)"
+                    onClick={() =>
+                      void snapArtboardToLayer({
+                        sourceMode: 'photo',
+                        includeBackground: true,
+                      })
+                    }
+                  >
+                    <Camera size={12} aria-hidden="true" />
+                    <span>Snap Artboard</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={isBusy}
+                    title="Snap only visible layers onto transparent PNG without backdrop (Cmd/Ctrl+Alt+Shift+E)"
+                    onClick={() =>
+                      void snapArtboardToLayer({
+                        sourceMode: 'photo',
+                        includeBackground: false,
+                      })
+                    }
+                  >
+                    <ImageIcon size={12} aria-hidden="true" />
+                    <span>Layers Only</span>
+                  </button>
+                </div>
               </div>
-            </div>
+            </>
           )}
         </div>
       </div>

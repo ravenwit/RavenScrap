@@ -1,12 +1,14 @@
 import { create } from 'zustand';
 import {
   TICKS_PER_SECOND,
+  createContainedSnapshotTransform,
   createDefaultAppearance,
   createDefaultColorAdjustments,
   createDefaultEdgeStyle,
   createDefaultTimeline,
   createEmptyDocument,
   createFullPhotoLayer,
+  createSnapshotPhotoLayer,
   normalizeColorAdjustments,
   type AdjustmentMaskLayer,
   type AudioClip,
@@ -42,7 +44,9 @@ import {
   type HistoryState,
 } from '@core/commands/history';
 import {
+  computeNextSnapshotLayerName,
   createAddPhotosCommand,
+  createAddSnapshotLayerCommand,
   createDeleteLayersCommand,
   createDocumentPatchCommand,
   createDuplicateLayerCommand,
@@ -120,6 +124,7 @@ import {
 import { upsertKeyframe, type CubicBezierTuple } from '@core/timeline/keyframes';
 import type { CollageMotionPresetId } from '@core/timeline/motionPresets';
 import {
+  formatTimecode,
   snapTickToFrame,
   ticksPerFrame,
   toEvenDimension,
@@ -162,6 +167,8 @@ import {
   hitTestLayers,
   hitTestVideoClips,
   renderFullResolutionExport,
+  renderPhotoArtboardSnapshot,
+  renderVideoArtboardSnapshot,
   type ViewportCamera,
 } from '@engine/renderer/compositor';
 import {
@@ -310,6 +317,29 @@ export interface ActiveCropSession {
   straightenDeg: number;
   useCleanEdge: boolean;
   activeHandle: CropHandleId | null;
+}
+
+export interface SnapArtboardOptions {
+  /** Include canvas backdrop (true) or capture visible layers onto transparent alpha (false). */
+  includeBackground?: boolean;
+  /** Capture source view ('photo' | 'video'); defaults to current workspaceMode. */
+  sourceMode?: WorkspaceMode;
+  /**
+   * Video-mode timeline placement:
+   * - `'clip'` (default in Video Mode): fixed-duration freeze-frame clip starting at playhead.
+   * - `'still'`: full-sequence still image layer (`[0, durationTicks]`).
+   */
+  videoPlacement?: 'clip' | 'still';
+  /** Fixed clip duration in seconds when `videoPlacement === 'clip'` (defaults to `snapshotClipDurationSec`). */
+  clipDurationSeconds?: number;
+}
+
+export interface SnapArtboardResult {
+  layerId: string;
+  clipId: string;
+  assetId: string;
+  width: number;
+  height: number;
 }
 
 export interface EditorStoreState {
@@ -617,6 +647,14 @@ export interface EditorStoreState {
     maxDimension: number,
     allowTransparency: boolean
   ) => Promise<HTMLCanvasElement>;
+
+  // Artboard & Video Frame Snapshot-to-Layer state/actions
+  lastSnapshotFlashAt: number;
+  snapshotClipDurationSec: number;
+  snapshotIncludeBackdrop: boolean;
+  setSnapshotClipDurationSec: (seconds: number) => void;
+  setSnapshotIncludeBackdrop: (include: boolean) => void;
+  snapArtboardToLayer: (options?: SnapArtboardOptions) => Promise<SnapArtboardResult | null>;
 
   // === Video Motion Studio State ===
   workspaceMode: WorkspaceMode;
@@ -1090,6 +1128,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   isBusy: false,
   autoSaveStatus: 'saved',
   toasts: [],
+
+  lastSnapshotFlashAt: 0,
+  snapshotClipDurationSec: 3,
+  snapshotIncludeBackdrop: true,
 
   // Video Motion Studio state
   workspaceMode: 'photo',
@@ -4297,6 +4339,267 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       maxDimension,
       allowTransparency,
     });
+  },
+
+  setSnapshotClipDurationSec(seconds) {
+    if (!Number.isFinite(seconds)) return;
+    const clamped = Math.max(0.1, Math.min(600, Math.round(seconds * 10) / 10));
+    set({ snapshotClipDurationSec: clamped });
+  },
+
+  setSnapshotIncludeBackdrop(include) {
+    set({ snapshotIncludeBackdrop: include });
+  },
+
+  async snapArtboardToLayer(options) {
+    if (get().isBusy) return null;
+
+    const sourceMode: WorkspaceMode = options?.sourceMode ?? get().workspaceMode;
+    const includeBackground =
+      options?.includeBackground !== undefined
+        ? options.includeBackground
+        : get().snapshotIncludeBackdrop;
+    const videoPlacement: 'clip' | 'still' =
+      options?.videoPlacement ?? (sourceMode === 'video' ? 'clip' : 'still');
+
+    if (sourceMode === 'video' && get().isPlaying) {
+      get().pause();
+    }
+
+    const docSnapshot = get().document;
+    const currentAssets = get().assets;
+    const currentMasks = get().masks;
+    const hasOpaqueBackdrop =
+      includeBackground && docSnapshot.canvas.background.pluginId !== 'transparent';
+
+    const tl = docSnapshot.timeline;
+    const fps = tl?.fps ?? 30;
+    const snappedTick = snapTickToFrame(get().playheadTick, fps);
+
+    if (sourceMode === 'photo') {
+      const hasVisibleLayers = docSnapshot.layers.some(
+        (l) => l.visible && currentAssets.has(l.assetId)
+      );
+      if (!hasOpaqueBackdrop && !hasVisibleLayers) {
+        get().pushToast(
+          'Nothing visible to snap — add a layer or choose a backdrop first',
+          'warning'
+        );
+        return null;
+      }
+    } else {
+      const evaluated = evaluateVideoFrameAtTick(docSnapshot, snappedTick);
+      const hasVisibleClips = evaluated.videoClips.some((ev) =>
+        currentAssets.has(ev.layer.assetId)
+      );
+      if (!hasOpaqueBackdrop && !hasVisibleClips) {
+        get().pushToast(
+          'No visible clips or backdrop at the current playhead to snap',
+          'warning'
+        );
+        return null;
+      }
+    }
+
+    set({ isBusy: true });
+    try {
+      const snapshotCanvas =
+        sourceMode === 'video'
+          ? await renderVideoArtboardSnapshot({
+              document: docSnapshot,
+              tick: snappedTick,
+              assets: currentAssets,
+              masks: currentMasks,
+              includeBackground,
+            })
+          : await renderPhotoArtboardSnapshot({
+              document: docSnapshot,
+              assets: currentAssets,
+              masks: currentMasks,
+              includeBackground,
+            });
+
+      const capturedW = Math.max(1, snapshotCanvas.width);
+      const capturedH = Math.max(1, snapshotCanvas.height);
+
+      let pngBlob: Blob;
+      try {
+        pngBlob = await new Promise<Blob>((resolve, reject) => {
+          snapshotCanvas.toBlob((blob) => {
+            if (blob) resolve(blob);
+            else reject(new Error('Failed to encode snapshot PNG image'));
+          }, 'image/png');
+        });
+      } finally {
+        snapshotCanvas.width = 0;
+        snapshotCanvas.height = 0;
+      }
+
+      const beforeDoc = get().document;
+      const activeTl = beforeDoc.timeline;
+      const activeFps = activeTl?.fps ?? 30;
+      const timecode = formatTimecode(snappedTick, activeFps);
+      const layerName = computeNextSnapshotLayerName(beforeDoc.layers, {
+        sourceMode,
+        includeBackground,
+        timecode,
+        videoPlacement,
+      });
+
+      const prepared = await prepareImportedPhoto(pngBlob, `${layerName}.png`, 4096);
+      const nextAssetsMap = new Map(get().assets);
+      if (nextAssetsMap.has(prepared.meta.id)) {
+        // Reuse deduplicated runtime asset and release the extra object URL
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(prepared.runtime.objectUrl);
+        }
+      } else {
+        nextAssetsMap.set(prepared.meta.id, prepared.runtime);
+      }
+
+      try {
+        await persistAssetBlob(
+          prepared.meta.hash,
+          prepared.meta.mimeType,
+          prepared.runtime.blob
+        );
+      } catch {
+        // Quota warning handled gracefully on autosave
+      }
+
+      const assetW = Math.max(1, prepared.meta.width || capturedW);
+      const assetH = Math.max(1, prepared.meta.height || capturedH);
+      const photoW = Math.max(1, beforeDoc.canvas.width);
+      const photoH = Math.max(1, beforeDoc.canvas.height);
+      const seqW = Math.max(1, activeTl?.width ?? photoW);
+      const seqH = Math.max(1, activeTl?.height ?? photoH);
+
+      const layerId = `layer_snap_${Date.now().toString(36)}_${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+
+      let layerTransform: Transform2D | undefined;
+      let syncTransformWithPhoto = true;
+      let videoTransform: Transform2D | undefined;
+      let clipRange: { inTick: number; outTick: number } | undefined;
+      let clampedClipSec = get().snapshotClipDurationSec;
+
+      if (sourceMode === 'video') {
+        const exactVideoTransform: Transform2D = {
+          x: seqW * 0.5,
+          y: seqH * 0.5,
+          anchorX: assetW * 0.5,
+          anchorY: assetH * 0.5,
+          scaleX: seqW / assetW,
+          scaleY: seqH / assetH,
+          rotation: 0,
+          flipX: false,
+          flipY: false,
+        };
+
+        const dimsMatch =
+          Math.abs(photoW - seqW) < 1e-3 && Math.abs(photoH - seqH) < 1e-3;
+        if (dimsMatch) {
+          layerTransform = exactVideoTransform;
+          syncTransformWithPhoto = true;
+        } else {
+          layerTransform = createContainedSnapshotTransform(
+            assetW,
+            assetH,
+            photoW,
+            photoH
+          );
+          syncTransformWithPhoto = false;
+          videoTransform = exactVideoTransform;
+        }
+
+        if (videoPlacement === 'clip') {
+          const rawSec = options?.clipDurationSeconds ?? get().snapshotClipDurationSec;
+          clampedClipSec = Math.max(
+            0.1,
+            Math.min(600, Number.isFinite(rawSec) ? rawSec : 3)
+          );
+          const durTicks = Math.max(
+            ticksPerFrame(activeFps),
+            Math.round(clampedClipSec * TICKS_PER_SECOND)
+          );
+          clipRange = {
+            inTick: snappedTick,
+            outTick: snappedTick + durTicks,
+          };
+        }
+      }
+
+      const layer = createSnapshotPhotoLayer({
+        id: layerId,
+        name: layerName,
+        asset: prepared.meta,
+        canvasWidth: photoW,
+        canvasHeight: photoH,
+        transform: layerTransform,
+      });
+
+      set({ assets: nextAssetsMap });
+
+      const { command, clipId } = createAddSnapshotLayerCommand({
+        doc: beforeDoc,
+        asset: prepared.meta,
+        layer,
+        clipRange,
+        syncTransformWithPhoto,
+        videoTransform,
+        label:
+          sourceMode === 'video'
+            ? videoPlacement === 'clip'
+              ? `Snap Freeze Clip "${layer.name}"`
+              : `Snap Still Image "${layer.name}"`
+            : `Snap Artboard "${layer.name}"`,
+      });
+
+      get().dispatchCommand(command);
+
+      set((s) => ({
+        selectedLayerIds: [layer.id],
+        selectedClipIds: [clipId],
+        activeMaskTarget: { kind: 'global' },
+        activeGradientSession: null,
+        activeCutoutStampSession: null,
+        activeCropSession: null,
+        activeToolId: s.activeToolId === 'photo-crop' ? 'select-transform' : s.activeToolId,
+        lastSnapshotFlashAt: Date.now(),
+      }));
+
+      void get().refreshStorageQuota();
+
+      const durText = Number.isInteger(clampedClipSec)
+        ? `${clampedClipSec}s`
+        : `${clampedClipSec.toFixed(1)}s`;
+      const toastMsg =
+        sourceMode === 'video'
+          ? videoPlacement === 'clip'
+            ? `Snapped ${durText} freeze clip at ${timecode} → "${layer.name}" (${assetW}×${assetH})`
+            : `Snapped still image at ${timecode} → "${layer.name}" (${assetW}×${assetH})`
+          : includeBackground
+            ? `Snapped artboard → "${layer.name}" (${assetW}×${assetH})`
+            : `Snapped visible layers (PNG) → "${layer.name}" (${assetW}×${assetH})`;
+      get().pushToast(toastMsg, 'success');
+
+      return {
+        layerId: layer.id,
+        clipId,
+        assetId: prepared.meta.id,
+        width: assetW,
+        height: assetH,
+      };
+    } catch (err) {
+      get().pushToast(
+        err instanceof Error ? err.message : 'Failed to snap artboard',
+        'warning'
+      );
+      return null;
+    } finally {
+      set({ isBusy: false });
+    }
   },
 
   // === Video Motion Studio Actions ===

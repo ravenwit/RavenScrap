@@ -1,8 +1,10 @@
 import React, { useRef, useState } from 'react';
 import {
   BookmarkPlus,
+  Camera,
   Film,
   HelpCircle,
+  Image as ImageIcon,
   Magnet,
   Maximize2,
   Music2,
@@ -84,6 +86,8 @@ export const TransportBar: React.FC = () => {
   const snapEnabled = useEditorStore((s) => s.snapEnabled);
   const timelineZoomPxPerSec = useEditorStore((s) => s.timelineZoomPxPerSec);
   const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
+  const isBusy = useEditorStore((s) => s.isBusy);
+  const snapshotClipDurationSec = useEditorStore((s) => s.snapshotClipDurationSec);
 
   const togglePlay = useEditorStore((s) => s.togglePlay);
   const setPlayheadTick = useEditorStore((s) => s.setPlayheadTick);
@@ -101,6 +105,7 @@ export const TransportBar: React.FC = () => {
   const addMarkerAtPlayhead = useEditorStore((s) => s.addMarkerAtPlayhead);
   const addTimelineTrack = useEditorStore((s) => s.addTimelineTrack);
   const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+  const snapArtboardToLayer = useEditorStore((s) => s.snapArtboardToLayer);
   const toggleShortcutsHelp = useEditorStore((s) => s.toggleShortcutsHelp);
 
   if (!tl) return null;
@@ -138,7 +143,7 @@ export const TransportBar: React.FC = () => {
 
   return (
     <div className="timeline-transport-bar">
-      {/* Left: Editing Tools (Razor, Ripple, Unlink, Snap, Marker, Add Media/Tracks) */}
+      {/* Left: Editing Tools (Razor, Ripple, Unlink, Snap, Marker, Frame Snap, Add Media/Tracks) */}
       <div className="transport-group">
         <input
           ref={mediaInputRef}
@@ -213,6 +218,40 @@ export const TransportBar: React.FC = () => {
           onClick={() => addMarkerAtPlayhead(`M${tl.markers.length + 1}`)}
         >
           <BookmarkPlus size={13} />
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm btn-icon"
+          disabled={isBusy}
+          aria-label={`Snap Freeze Clip (${snapshotClipDurationSec}s) at Playhead`}
+          title={`Snap Freeze Clip (${snapshotClipDurationSec}s) at Playhead (Cmd/Ctrl+Shift+E) · Alt+Click for Transparent PNG`}
+          onClick={(e) => {
+            void snapArtboardToLayer({
+              sourceMode: 'video',
+              videoPlacement: 'clip',
+              includeBackground: e.altKey ? false : undefined,
+            });
+          }}
+        >
+          <Camera size={13} />
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm btn-icon"
+          disabled={isBusy}
+          aria-label="Snap Still Image Layer from Playhead Frame"
+          title="Snap Still Image Layer (Full Sequence) from Playhead Frame · Alt+Click for Transparent PNG"
+          onClick={(e) => {
+            void snapArtboardToLayer({
+              sourceMode: 'video',
+              videoPlacement: 'still',
+              includeBackground: e.altKey ? false : undefined,
+            });
+          }}
+        >
+          <ImageIcon size={13} />
         </button>
 
         <span className="hud-sep" />

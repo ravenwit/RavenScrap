@@ -130,6 +130,15 @@ export const EditorShell: React.FC = () => {
         return;
       }
 
+      // Snap current Artboard / Video Frame to a new image layer (Cmd/Ctrl+Shift+E, +Alt for transparent layers only)
+      if (isMod && e.shiftKey && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        void state.snapArtboardToLayer({
+          includeBackground: e.altKey ? false : undefined,
+        });
+        return;
+      }
+
       // Interactive Crop & Straighten keyboard accessibility (Enter apply, Esc cancel, Arrows pan crop box)
       if (state.activeCropSession) {
         if (e.key === 'Enter') {

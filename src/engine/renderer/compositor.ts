@@ -28,7 +28,7 @@ import {
   type EvaluatedTimelineFrame,
   type EvaluatedVideoClip,
 } from '@core/timeline/evaluator';
-import type { VideoMediaPool } from '@engine/media/videoDecoderRuntime';
+import { VideoMediaPool } from '@engine/media/videoDecoderRuntime';
 import type { MaskRuntime } from '@engine/storage/maskStorage';
 import {
   FragmentBitmapCache,
@@ -1107,6 +1107,8 @@ export async function renderVideoFrameToCanvas(params: {
   photoCache: FragmentBitmapCache;
   videoPool: VideoMediaPool;
   videoEdgeCache: VideoEdgeStyleCache;
+  allowTransparency?: boolean;
+  includeBackground?: boolean;
 }): Promise<void> {
   const {
     targetCanvas,
@@ -1117,6 +1119,8 @@ export async function renderVideoFrameToCanvas(params: {
     photoCache,
     videoPool,
     videoEdgeCache,
+    allowTransparency = false,
+    includeBackground = true,
   } = params;
 
   const ctx = targetCanvas.getContext('2d');
@@ -1149,13 +1153,17 @@ export async function renderVideoFrameToCanvas(params: {
   ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   ctx.clearRect(0, 0, seqW, seqH);
 
-  const bgId = doc.canvas.background.pluginId;
-  if (bgId === 'transparent') {
-    ctx.fillStyle = '#0e0e11';
-    ctx.fillRect(0, 0, seqW, seqH);
-  } else {
-    const bgPlugin = backgroundRegistry.getOrFirst(bgId);
-    bgPlugin.renderBackground(ctx, seqW, seqH, doc.canvas.background.params, true);
+  if (includeBackground) {
+    const bgId = doc.canvas.background.pluginId;
+    if (bgId === 'transparent') {
+      if (!allowTransparency) {
+        ctx.fillStyle = '#0e0e11';
+        ctx.fillRect(0, 0, seqW, seqH);
+      }
+    } else {
+      const bgPlugin = backgroundRegistry.getOrFirst(bgId);
+      bgPlugin.renderBackground(ctx, seqW, seqH, doc.canvas.background.params, true);
+    }
   }
 
   for (const ev of evaluated.videoClips) {
@@ -1274,3 +1282,147 @@ export async function renderFullResolutionExport(params: {
   ctx.restore();
   return exportCanvas;
 }
+
+/**
+ * Renders the current Photo Studio Artboard at exact 1:1 native resolution (capped at `maxDimension`,
+ * never upscaled), preserving true PNG alpha transparency when `includeBackground === false` or when
+ * the canvas backdrop is `'transparent'`.
+ */
+export async function renderPhotoArtboardSnapshot(params: {
+  document: ProjectDocument;
+  assets: Map<string, LoadedAssetRuntime>;
+  masks: Map<string, MaskRuntime>;
+  includeBackground?: boolean;
+  maxDimension?: number;
+}): Promise<HTMLCanvasElement> {
+  const {
+    document: doc,
+    assets,
+    masks,
+    includeBackground = true,
+    maxDimension = 4096,
+  } = params;
+
+  const cw = Math.max(1, doc.canvas.width);
+  const ch = Math.max(1, doc.canvas.height);
+  const maxCap = Math.min(4096, Math.max(64, maxDimension));
+  const snapScale = Math.min(1, maxCap / Math.max(1, cw, ch));
+
+  const outW = Math.max(1, Math.round(cw * snapScale));
+  const outH = Math.max(1, Math.round(ch * snapScale));
+
+  const snapshotCanvas = document.createElement('canvas');
+  snapshotCanvas.width = outW;
+  snapshotCanvas.height = outH;
+  const ctx = snapshotCanvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not allocate snapshot canvas context');
+  }
+
+  ctx.clearRect(0, 0, outW, outH);
+  ctx.save();
+  ctx.scale(snapScale, snapScale);
+
+  if (includeBackground) {
+    const bgPlugin = backgroundRegistry.getOrFirst(doc.canvas.background.pluginId);
+    bgPlugin.renderBackground(ctx, cw, ch, doc.canvas.background.params, true);
+  }
+
+  const scratchCanvas = document.createElement('canvas');
+  try {
+    for (const layer of doc.layers) {
+      if (!layer.visible) continue;
+      const asset = assets.get(layer.assetId);
+      if (!asset) continue;
+
+      const desiredScale =
+        Math.max(layer.transform.scaleX, layer.transform.scaleY) * snapScale;
+      const rendered = rasterizeFragmentToCanvas(
+        layer,
+        asset,
+        masks,
+        desiredScale,
+        4096,
+        scratchCanvas
+      );
+      if (!rendered) continue;
+
+      drawLayerBitmap(ctx, layer, rendered, snapScale);
+    }
+  } finally {
+    scratchCanvas.width = 0;
+    scratchCanvas.height = 0;
+  }
+
+  ctx.restore();
+  return snapshotCanvas;
+}
+
+/**
+ * Deterministically renders the evaluated Video Motion Sequence frame at `tick` at exact 1:1 native
+ * sequence resolution (capped at `maxDimension`, never upscaled), preserving true PNG alpha
+ * transparency when `includeBackground === false` or the backdrop is `'transparent'`.
+ */
+export async function renderVideoArtboardSnapshot(params: {
+  document: ProjectDocument;
+  tick: number;
+  assets: Map<string, LoadedAssetRuntime>;
+  masks: Map<string, MaskRuntime>;
+  includeBackground?: boolean;
+  maxDimension?: number;
+  videoPool?: VideoMediaPool;
+}): Promise<HTMLCanvasElement> {
+  const {
+    document: doc,
+    tick,
+    assets,
+    masks,
+    includeBackground = true,
+    maxDimension = 4096,
+  } = params;
+
+  const evaluated = evaluateVideoFrameAtTick(doc, tick);
+  const seqW = Math.max(1, evaluated.timeline.width);
+  const seqH = Math.max(1, evaluated.timeline.height);
+  const maxCap = Math.min(4096, Math.max(64, maxDimension));
+  const snapScale = Math.min(1, maxCap / Math.max(1, seqW, seqH));
+
+  const outW = Math.max(1, Math.round(seqW * snapScale));
+  const outH = Math.max(1, Math.round(seqH * snapScale));
+
+  const snapshotCanvas = document.createElement('canvas');
+  snapshotCanvas.width = outW;
+  snapshotCanvas.height = outH;
+
+  const photoCache = new FragmentBitmapCache(12);
+  const videoEdgeCache = new VideoEdgeStyleCache(12);
+  const ownsPool = !params.videoPool;
+  const videoPool = params.videoPool ?? new VideoMediaPool(8);
+
+  try {
+    await renderVideoFrameToCanvas({
+      targetCanvas: snapshotCanvas,
+      document: doc,
+      tick,
+      assets,
+      masks,
+      photoCache,
+      videoPool,
+      videoEdgeCache,
+      allowTransparency: true,
+      includeBackground,
+    });
+    return snapshotCanvas;
+  } catch (err) {
+    snapshotCanvas.width = 0;
+    snapshotCanvas.height = 0;
+    throw err;
+  } finally {
+    photoCache.clear();
+    videoEdgeCache.clear();
+    if (ownsPool) {
+      videoPool.dispose();
+    }
+  }
+}
+

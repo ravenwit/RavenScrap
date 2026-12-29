@@ -736,3 +736,110 @@ export function createFullPhotoLayer(params: {
     adjustmentMasks: [],
   };
 }
+
+/**
+ * Computes a centered aspect-preserving `contain` transform placing an `assetWidth × assetHeight`
+ * image cleanly inside a `targetWidth × targetHeight` frame (evaluates to exact 1:1 when sizes match).
+ */
+export function createContainedSnapshotTransform(
+  assetWidth: number,
+  assetHeight: number,
+  targetWidth: number,
+  targetHeight: number
+): Transform2D {
+  const w = Math.max(1, assetWidth);
+  const h = Math.max(1, assetHeight);
+  const tw = Math.max(1, targetWidth);
+  const th = Math.max(1, targetHeight);
+  const fitScale = Math.min(tw / w, th / h);
+  return {
+    x: tw * 0.5,
+    y: th * 0.5,
+    anchorX: w * 0.5,
+    anchorY: h * 0.5,
+    scaleX: fitScale,
+    scaleY: fitScale,
+    rotation: 0,
+    flipX: false,
+    flipY: false,
+  };
+}
+
+/**
+ * Creates a pixel-registered artboard/frame snapshot `FragmentLayer`:
+ * - Clean Cut edge (`borderWidth: 0`) so snapshot edges stay crisp while remaining tearable.
+ * - Neutral Develop, `paperGrain: 0`, and `shadow.enabled: false` so effects aren't double-applied.
+ * - Default transform maps `[0..asset.width, 0..asset.height]` edge-to-edge onto `[0..canvasWidth, 0..canvasHeight]`.
+ */
+export function createSnapshotPhotoLayer(params: {
+  id: string;
+  name: string;
+  asset: MediaAssetMeta;
+  canvasWidth: number;
+  canvasHeight: number;
+  seed?: number;
+  transform?: Transform2D;
+}): FragmentLayer {
+  const { id, name, asset, canvasWidth, canvasHeight, seed, transform } = params;
+  const w = Math.max(1, asset.width);
+  const h = Math.max(1, asset.height);
+  const cw = Math.max(1, canvasWidth);
+  const ch = Math.max(1, canvasHeight);
+  const rectRing: Ring2D = [
+    [0, 0],
+    [w, 0],
+    [w, h],
+    [0, h],
+  ];
+
+  const resolvedTransform: Transform2D = transform ?? {
+    x: cw * 0.5,
+    y: ch * 0.5,
+    anchorX: w * 0.5,
+    anchorY: h * 0.5,
+    scaleX: cw / w,
+    scaleY: ch / h,
+    rotation: 0,
+    flipX: false,
+    flipY: false,
+  };
+
+  return {
+    id,
+    name,
+    assetId: asset.id,
+    mediaKind: 'image',
+    visible: true,
+    visibleInVideo: true,
+    locked: false,
+    mask: {
+      outer: rectRing,
+      holes: [],
+    },
+    transform: resolvedTransform,
+    edgeStyle: {
+      styleId: 'clean',
+      seed: seed ?? Math.floor(Math.random() * 0x7fffffff),
+      params: {
+        borderWidth: 0,
+        borderColor: '#ffffff',
+      },
+    },
+    appearance: {
+      ...createDefaultAppearance(),
+      opacity: 1,
+      blendMode: 'source-over',
+      shadow: {
+        enabled: false,
+        blur: 14,
+        offsetX: 3,
+        offsetY: 6,
+        color: 'rgba(0, 0, 0, 0.34)',
+      },
+      paperGrain: 0,
+      color: createDefaultColorAdjustments(),
+    },
+    adjustmentMasks: [],
+  };
+}
+
