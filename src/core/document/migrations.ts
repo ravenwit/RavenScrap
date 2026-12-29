@@ -4,12 +4,17 @@ import {
   normalizeColorAdjustments,
   type FragmentLayer,
   type MediaAssetMeta,
+  type PhotoToVideoFitMode,
   type ProjectDocument,
   type TimelineDocument,
   type TimelineTrack,
   type VideoClip,
 } from '@core/document/types';
 import { normalizeTimelineFps, toEvenDimension } from '@core/timeline/timebase';
+
+function normalizePhotoFitMode(mode: unknown): PhotoToVideoFitMode {
+  return mode === 'cover' || mode === 'native' ? mode : 'contain';
+}
 
 export function createDefaultTimelineDocument(
   layers: readonly FragmentLayer[] = [],
@@ -19,13 +24,17 @@ export function createDefaultTimelineDocument(
     height?: number;
     fps?: 12 | 24 | 25 | 30 | 50 | 60;
     durationTicks?: number;
+    matchCanvasDimensions?: boolean;
+    photoFitMode?: PhotoToVideoFitMode;
   }
 ): TimelineDocument {
   const base = createDefaultTimeline(
     10,
     options?.width ?? 1920,
     options?.height ?? 1080,
-    options?.fps ?? 30
+    options?.fps ?? 30,
+    options?.matchCanvasDimensions ?? false,
+    normalizePhotoFitMode(options?.photoFitMode)
   );
 
   let durationTicks = options?.durationTicks ?? base.durationTicks;
@@ -87,6 +96,8 @@ export function createDefaultTimelineDocument(
   return {
     width: toEvenDimension(base.width),
     height: toEvenDimension(base.height),
+    matchCanvasDimensions: base.matchCanvasDimensions,
+    photoFitMode: base.photoFitMode,
     fps: normalizeTimelineFps(base.fps),
     durationTicks: Math.max(TICKS_PER_SECOND, Math.round(durationTicks)),
     tracks: [...videoTracks, audioTrack],
@@ -106,7 +117,12 @@ export function syncTimelineWithLayers(doc: ProjectDocument): ProjectDocument {
     return {
       ...doc,
       schemaVersion: 2,
-      timeline: createDefaultTimelineDocument(doc.layers, doc.assets),
+      timeline: createDefaultTimelineDocument(doc.layers, doc.assets, {
+        width: toEvenDimension(doc.canvas.width),
+        height: toEvenDimension(doc.canvas.height),
+        matchCanvasDimensions: true,
+        photoFitMode: 'contain',
+      }),
     };
   }
 
@@ -222,13 +238,23 @@ export function syncTimelineWithLayers(doc: ProjectDocument): ProjectDocument {
     if (ac.outTick > durationTicks) durationTicks = ac.outTick;
   }
 
+  const matchCanvasDimensions = Boolean(existingTimeline.matchCanvasDimensions);
+  const resolvedWidth = matchCanvasDimensions
+    ? toEvenDimension(doc.canvas.width)
+    : toEvenDimension(existingTimeline.width);
+  const resolvedHeight = matchCanvasDimensions
+    ? toEvenDimension(doc.canvas.height)
+    : toEvenDimension(existingTimeline.height);
+
   return {
     ...doc,
     schemaVersion: 2,
     timeline: {
       ...existingTimeline,
-      width: toEvenDimension(existingTimeline.width),
-      height: toEvenDimension(existingTimeline.height),
+      width: resolvedWidth,
+      height: resolvedHeight,
+      matchCanvasDimensions,
+      photoFitMode: normalizePhotoFitMode(existingTimeline.photoFitMode),
       fps: normalizeTimelineFps(existingTimeline.fps),
       durationTicks: Math.max(TICKS_PER_SECOND, Math.round(durationTicks)),
       tracks,

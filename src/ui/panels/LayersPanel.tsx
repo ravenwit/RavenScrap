@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Camera,
   Copy,
   Eye,
   EyeOff,
@@ -27,12 +28,15 @@ export const LayersPanel: React.FC = () => {
   const masks = useEditorStore((s) => s.masks);
   const selectedLayerIds = useEditorStore((s) => s.selectedLayerIds);
   const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  const isBusy = useEditorStore((s) => s.isBusy);
+  const snapshotClipDurationSec = useEditorStore((s) => s.snapshotClipDurationSec);
   useEditorStore((s) => s.brushRenderTick);
 
   const selectLayers = useEditorStore((s) => s.selectLayers);
   const setInspectorTab = useEditorStore((s) => s.setInspectorTab);
   const setWorkspaceMode = useEditorStore((s) => s.setWorkspaceMode);
   const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+  const snapArtboardToLayer = useEditorStore((s) => s.snapArtboardToLayer);
   const toggleLayerVisibility = useEditorStore((s) => s.toggleLayerVisibility);
   const toggleLayerLock = useEditorStore((s) => s.toggleLayerLock);
   const reorderLayer = useEditorStore((s) => s.reorderLayer);
@@ -72,6 +76,34 @@ export const LayersPanel: React.FC = () => {
             onClick={() => fileRef.current?.click()}
           >
             <ImagePlus size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-toggle"
+            disabled={isBusy}
+            aria-label={
+              workspaceMode === 'video'
+                ? 'Snap Current Video Frame to New Layer'
+                : 'Snap Current Artboard to New Layer'
+            }
+            title={
+              workspaceMode === 'video'
+                ? `Snap Current Video Frame (${snapshotClipDurationSec}s clip) to Layer (Cmd/Ctrl+Shift+E) · Shift+Click for Full Still · Alt+Click for Transparent PNG`
+                : 'Snap Current Artboard as New Image Layer (Cmd/Ctrl+Shift+E) · Alt+Click for Transparent Layers Only'
+            }
+            onClick={(e) => {
+              void snapArtboardToLayer({
+                includeBackground: e.altKey ? false : undefined,
+                videoPlacement:
+                  workspaceMode === 'video'
+                    ? e.shiftKey
+                      ? 'still'
+                      : 'clip'
+                    : 'still',
+              });
+            }}
+          >
+            <Camera size={13} />
           </button>
           <button
             type="button"

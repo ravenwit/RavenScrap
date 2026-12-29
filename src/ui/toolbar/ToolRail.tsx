@@ -3,6 +3,7 @@ import {
   Blend,
   Check,
   ChevronDown,
+  Crop,
   Hand,
   Lasso,
   MousePointer2,
@@ -22,6 +23,7 @@ import { useEditorStore } from '@ui/store/useEditorStore';
 
 export const TOOL_ICON_MAP: Record<string, LucideIcon> = {
   MousePointer2,
+  Crop,
   Scissors,
   Lasso,
   Shapes,
@@ -142,13 +144,14 @@ export const ToolRail: React.FC = () => {
               key={tool.id}
               type="button"
               className={`dock-tool-btn ${isActive ? 'active' : ''}`}
+              aria-pressed={isActive}
               title={`${tool.name} (${tool.shortcut}) — ${tool.description}`}
               onClick={() => {
                 setOpenFlyoutGroup(null);
                 setActiveTool(tool.id);
               }}
             >
-              <Icon size={17} strokeWidth={2.1} />
+              <Icon size={17} strokeWidth={2.1} aria-hidden="true" />
               <span className="dock-tool-label">{tool.shortLabel}</span>
               <kbd className="dock-tool-kbd">{tool.shortcut}</kbd>
             </button>
@@ -177,6 +180,7 @@ export const ToolRail: React.FC = () => {
               <button
                 type="button"
                 className="dock-group-main-btn"
+                aria-pressed={isGroupActive}
                 title={
                   isGroupActive
                     ? `${currentTool.name} (${currentTool.shortcut}) — Click to switch ${slot.groupLabel} tool (${slot.groupShortcut} / Shift+${slot.groupShortcut})`
@@ -201,8 +205,8 @@ export const ToolRail: React.FC = () => {
                   }
                 }}
               >
-                <span className={`dock-group-dot dot-${slot.group}`} />
-                <CurrentIcon size={17} strokeWidth={2.1} />
+                <span className={`dock-group-dot dot-${slot.group}`} aria-hidden="true" />
+                <CurrentIcon size={17} strokeWidth={2.1} aria-hidden="true" />
                 <span className="dock-tool-label">{displayLabel}</span>
                 <kbd className="dock-tool-kbd">{displayKbd}</kbd>
               </button>

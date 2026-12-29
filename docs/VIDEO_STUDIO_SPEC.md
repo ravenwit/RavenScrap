@@ -258,14 +258,19 @@ Between $(t_0, v_0)$ and $(t_1, v_1)$ with normalized progress $u = \frac{t - t_
 - Evaluate $v(t) = v_0 + (v_1 - v_0)\cdot Y(s)$. Allowing $y_1 < 0$ or $y_2 > 1$ natively supports elastic bounce / paper-snap overshoot.
 - Rotation interpolates continuously in radians (never wrapped modulo $2\pi$) so multi-turn spins work naturally.
 
-### 5.4 Photo ↔ Video Center-Anchored Coordinate Bijection
-Let Photo Artboard size be $(W_p, H_p)$ with center $C_p = (W_p/2, H_p/2)$, and Video Sequence size be even dimensions $(W_v, H_v)$ ($W_v \equiv H_v \equiv 0 \pmod 2$ for H.264/VP9 4:2:0 chroma subsampling) with center $C_v = (W_v/2, H_v/2)$:
+### 5.4 Photo ↔ Video Proportional Coordinate Bijection & Match Photo Mode
+Let Photo Artboard size be $(W_p, H_p)$ with center $C_p = (W_p/2, H_p/2)$, and Video Sequence size be even dimensions $(W_v, H_v)$ ($W_v \equiv H_v \equiv 0 \pmod 2$ for H.264/VP9 4:2:0 chroma subsampling) with center $C_v = (W_v/2, H_v/2)$.
 
+- New projects and `v1 → v2` migrations default to `matchCanvasDimensions: true` ($W_v = \text{even}(W_p),\; H_v = \text{even}(H_p)$), giving an exact $1:1$ identity mapping ($s = 1$) with zero scrap movement when switching tabs.
+- When Video Sequence uses an independent preset or custom dimensions, `photoFitMode` determines the uniform scalar $s > 0$:
+  - **`contain` (default)**: $s = \min(W_v / W_p,\; H_v / H_p)$ — entire Photo artboard fits inside Video frame with zero clipping (exact full-frame match when aspect ratios match).
+  - **`cover`**: $s = \max(W_v / W_p,\; H_v / H_p)$ — fills Video frame edge-to-edge full-bleed.
+  - **`native`**: $s = 1$ — preserves raw unscaled pixel sizes centered.
 - **Photo → Video (when `syncTransformWithPhoto === true`)**:
-  $$(x_v, y_v) = (x_p - C_{p,x} + C_{v,x},\;\; y_p - C_{p,y} + C_{v,y})$$
-- **Video → Photo (`Push to Photo`)**:
-  $$(x_p, y_p) = (x_v - C_{v,x} + C_{p,x},\;\; y_v - C_{v,y} + C_{p,y})$$
-- Example: Photo `1920×1440` ($C_p = (960, 720)$) → Video `1080×1920` ($C_v = (540, 960)$). A centered scrap at $(960, 720)$ lands at $(540, 960)$ (exact center). On first Video edit/keyframe, `videoTransform` snapshots the Video-space coordinates and detaches `syncTransformWithPhoto = false`, keeping Photo layout untouched.
+  $$(x_v, y_v) = \left(\frac{W_v}{2} + \left(x_p - \frac{W_p}{2}\right)\cdot s,\;\; \frac{H_v}{2} + \left(y_p - \frac{H_p}{2}\right)\cdot s\right), \quad (\text{scaleX}_v, \text{scaleY}_v) = (\text{scaleX}_p\cdot s,\; \text{scaleY}_p\cdot s)$$
+- **Video → Photo (`Push to Photo` & synced Video-mode rips/crops)**:
+  $$(x_p, y_p) = \left(\frac{W_p}{2} + \frac{x_v - W_v/2}{s},\;\; \frac{H_p}{2} + \frac{y_v - H_v/2}{s}\right), \quad (\text{scaleX}_p, \text{scaleY}_p) = \left(\frac{\text{scaleX}_v}{s},\; \frac{\text{scaleY}_v}{s}\right)$$
+- Example: Photo `2560×1440` ($16:9$) → Video `1920×1080` ($16:9$) gives $s = 0.75$. Every corner and cropped seam maps $100\%$ identically into the `1080p` frame with zero off-frame clipping. On deliberate Video edit (past the click-drag deadzone) or keyframe, `videoTransform` snapshots the Video-space coordinates and detaches `syncTransformWithPhoto = false`, keeping Photo layout untouched.
 
 ### 5.5 60 FPS Live Playback & Offline Export Budgets
 - **Frame budget at $60\text{ fps}$**: $1000 / 60 \approx \mathbf{16.67\text{ ms}}$.

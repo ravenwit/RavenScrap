@@ -3,6 +3,7 @@ import {
   type ClipTransition,
   type KeyframeEasing,
   type MaskAnimatableChannel,
+  type PhotoToVideoFitMode,
   type ProjectDocument,
   type TimelineDocument,
   type TimelineFps,
@@ -54,7 +55,15 @@ import { createDocumentPatchCommand } from './commands';
 import type { DocumentCommand } from './history';
 
 function ensureTimeline(doc: ProjectDocument): TimelineDocument {
-  return doc.timeline ?? createDefaultTimelineDocument(doc.layers, doc.assets);
+  return (
+    doc.timeline ??
+    createDefaultTimelineDocument(doc.layers, doc.assets, {
+      width: toEvenDimension(doc.canvas.width),
+      height: toEvenDimension(doc.canvas.height),
+      matchCanvasDimensions: true,
+      photoFitMode: 'contain',
+    })
+  );
 }
 
 function patchTimeline(
@@ -78,22 +87,59 @@ function patchTimeline(
 
 export function createUpdateSequenceSettingsCommand(
   doc: ProjectDocument,
-  patch: Partial<{ width: number; height: number; fps: TimelineFps; durationTicks: number }>,
+  patch: Partial<{
+    width: number;
+    height: number;
+    matchCanvasDimensions: boolean;
+    photoFitMode: PhotoToVideoFitMode;
+    fps: TimelineFps;
+    durationTicks: number;
+  }>,
   label = 'Update Sequence Settings',
   coalesceKey?: string
 ): DocumentCommand {
   return patchTimeline(
     doc,
-    (tl) => ({
-      ...tl,
-      width: patch.width !== undefined ? toEvenDimension(patch.width) : tl.width,
-      height: patch.height !== undefined ? toEvenDimension(patch.height) : tl.height,
-      fps: patch.fps !== undefined ? normalizeTimelineFps(patch.fps) : tl.fps,
-      durationTicks:
-        patch.durationTicks !== undefined
-          ? Math.max(600, Math.round(patch.durationTicks))
-          : tl.durationTicks,
-    }),
+    (tl) => {
+      const explicitResize = patch.width !== undefined || patch.height !== undefined;
+      const nextMatch =
+        patch.matchCanvasDimensions !== undefined
+          ? patch.matchCanvasDimensions
+          : explicitResize
+            ? false
+            : Boolean(tl.matchCanvasDimensions);
+
+      const nextWidth = nextMatch
+        ? toEvenDimension(doc.canvas.width)
+        : patch.width !== undefined
+          ? toEvenDimension(patch.width)
+          : tl.width;
+      const nextHeight = nextMatch
+        ? toEvenDimension(doc.canvas.height)
+        : patch.height !== undefined
+          ? toEvenDimension(patch.height)
+          : tl.height;
+
+      const nextFitMode: PhotoToVideoFitMode =
+        patch.photoFitMode === 'contain' ||
+        patch.photoFitMode === 'cover' ||
+        patch.photoFitMode === 'native'
+          ? patch.photoFitMode
+          : (tl.photoFitMode ?? 'contain');
+
+      return {
+        ...tl,
+        width: nextWidth,
+        height: nextHeight,
+        matchCanvasDimensions: nextMatch,
+        photoFitMode: nextFitMode,
+        fps: patch.fps !== undefined ? normalizeTimelineFps(patch.fps) : tl.fps,
+        durationTicks:
+          patch.durationTicks !== undefined
+            ? Math.max(600, Math.round(patch.durationTicks))
+            : tl.durationTicks,
+      };
+    },
     label,
     coalesceKey
   );
@@ -717,8 +763,42 @@ export function createSyncClipFromPhotoCommand(
 }
 
 /**
+ * Re-links every VideoClip in the timeline back to its Photo Studio layer transform in one Undo step.
+ */
+export function createSyncAllClipsFromPhotoCommand(
+  doc: ProjectDocument,
+  clearTransformKeyframes = true
+): DocumentCommand {
+  return patchTimeline(
+    doc,
+    (tl) => ({
+      ...tl,
+      videoClips: tl.videoClips.map((c) => {
+        const nextKf = { ...c.keyframes };
+        if (clearTransformKeyframes) {
+          delete nextKf.x;
+          delete nextKf.y;
+          delete nextKf.scaleX;
+          delete nextKf.scaleY;
+          delete nextKf.rotation;
+          delete nextKf.anchorX;
+          delete nextKf.anchorY;
+        }
+        return {
+          ...c,
+          syncTransformWithPhoto: true,
+          videoTransform: undefined,
+          keyframes: nextKf,
+        };
+      }),
+    }),
+    'Sync All Clips from Photo'
+  );
+}
+
+/**
  * `Push to Photo`: projects the clip's evaluated Video transform at `tick` back onto
- * the Photo Artboard via the exact inverse center-anchored bijection!
+ * the Photo Artboard via the exact inverse center-anchored proportional bijection!
  */
 export function createPushClipToPhotoCommand(
   doc: ProjectDocument,
@@ -749,7 +829,8 @@ export function createPushClipToPhotoCommand(
     doc.canvas.width,
     doc.canvas.height,
     tl.width,
-    tl.height
+    tl.height,
+    tl.photoFitMode ?? 'contain'
   );
 
   return createDocumentPatchCommand({

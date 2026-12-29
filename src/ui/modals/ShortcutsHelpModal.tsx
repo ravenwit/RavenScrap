@@ -68,10 +68,12 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
   },
   {
     id: 'photo-tools',
-    title: 'Photo Studio, Cutting & Masking',
+    title: 'Photo Studio, Cropping, Cutting & Masking',
     category: 'photo',
     items: [
       { keys: ['V'], action: 'Select & Transform Tool' },
+      { keys: ['K'], action: 'Crop & Straighten Tool', detail: 'Enter to Apply · Esc to Cancel · Arrows pan crop box' },
+      { keys: ['←', '→', '↑', '↓'], action: 'Nudge Selected Piece (1px)', detail: 'Shift + Arrows for 10px · Alt + Arrows in Video Mode' },
       { keys: ['C'], action: 'Cut Group (Rip / Freehand / Shape)', detail: 'Press again or Shift+C to cycle' },
       { keys: ['R', 'L', 'S'], action: 'Direct Cut Tools', detail: 'Rip Line / Freehand Lasso / Shape Cut' },
       { keys: ['M'], action: 'Mask Group (Brush / Gradient / Wand)', detail: 'Press again or Shift+M to cycle' },
@@ -91,6 +93,16 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
       { keys: ['Cmd / Ctrl', 'Z'], action: 'Undo' },
       { keys: ['Cmd / Ctrl', 'Shift', 'Z'], action: 'Redo', detail: 'Also Cmd/Ctrl + Y' },
       { keys: ['Cmd / Ctrl', 'D'], action: 'Duplicate Selected Layer' },
+      {
+        keys: ['Cmd / Ctrl', 'Shift', 'E'],
+        action: 'Snap Artboard / Video Frame to Layer',
+        detail: 'Photo: 1:1 Artboard Snap · Video: Fixed-Duration Freeze Clip',
+      },
+      {
+        keys: ['Cmd / Ctrl', 'Alt / Opt', 'Shift', 'E'],
+        action: 'Snap Visible Layers Only (Transparent PNG)',
+        detail: 'Omits backdrop surface for instant transparent cutout layers',
+      },
       { keys: ['Cmd / Ctrl', '\\'], action: 'Toggle Sidebars (Focus Mode)' },
       { keys: ['?'], action: 'Toggle This Shortcuts Guide', detail: 'Esc to close' },
     ],

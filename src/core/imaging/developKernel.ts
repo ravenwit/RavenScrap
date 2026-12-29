@@ -616,3 +616,99 @@ export function processDevelopBuffer(params: {
 
   void hasSpatial;
 }
+
+export interface AutoEnhanceTonePatch {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  vibrance: number;
+}
+
+/**
+ * Computes balanced, non-destructive 1-click Auto Enhance tone adjustments from an RGBA buffer
+ * using luminance percentiles (2%, 15%, 50%, 98%) and mean saturation.
+ */
+export function computeAutoEnhanceAdjustments(
+  rgba: Uint8ClampedArray
+): AutoEnhanceTonePatch {
+  const hist = new Uint32Array(256);
+  let opaqueCount = 0;
+  let satSum = 0;
+
+  for (let i = 0; i < rgba.length; i += 4) {
+    if (rgba[i + 3] <= 16) continue;
+    const r = rgba[i];
+    const g = rgba[i + 1];
+    const b = rgba[i + 2];
+    const lum = Math.min(255, Math.max(0, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
+    hist[lum]++;
+    opaqueCount++;
+
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    satSum += maxC > 0 ? (maxC - minC) / maxC : 0;
+  }
+
+  if (opaqueCount === 0) {
+    return {
+      exposure: 0,
+      contrast: 0,
+      highlights: 0,
+      shadows: 0,
+      whites: 0,
+      blacks: 0,
+      vibrance: 0,
+    };
+  }
+
+  const percentile = (q: number): number => {
+    const target = Math.max(1, Math.round(opaqueCount * q));
+    let acc = 0;
+    for (let bin = 0; bin < 256; bin++) {
+      acc += hist[bin];
+      if (acc >= target) return bin / 255;
+    }
+    return 1;
+  };
+
+  const p2 = percentile(0.02);
+  const p15 = percentile(0.15);
+  const p50 = percentile(0.5);
+  const p98 = percentile(0.98);
+  const meanSat = satSum / opaqueCount;
+
+  const rawEv = Math.log2(0.48 / Math.max(0.08, p50)) * 0.45;
+  const clampedEv = Math.max(-0.85, Math.min(0.85, rawEv));
+  const exposure = Math.round(clampedEv * 20) / 20;
+
+  const dynamicRange = Math.max(0, p98 - p2);
+  const contrast =
+    dynamicRange < 0.78
+      ? Math.round(Math.max(4, Math.min(26, (0.82 - dynamicRange) * 45)))
+      : 0;
+
+  const highlights =
+    p98 > 0.89 ? -Math.round(Math.max(0, Math.min(28, (p98 - 0.88) * 180))) : 0;
+  const shadows =
+    p15 < 0.16 ? Math.round(Math.max(0, Math.min(28, (0.18 - p15) * 160))) : 0;
+  const whites =
+    p98 < 0.88 ? Math.round(Math.max(0, Math.min(24, (0.92 - p98) * 70))) : 0;
+  const blacks =
+    p2 > 0.08 ? -Math.round(Math.max(0, Math.min(22, (p2 - 0.05) * 70))) : 0;
+  const vibrance =
+    meanSat < 0.42 ? Math.round(Math.max(4, Math.min(22, (0.45 - meanSat) * 55))) : 0;
+
+  return {
+    exposure: Math.abs(exposure) < 0.04 ? 0 : exposure,
+    contrast,
+    highlights,
+    shadows,
+    whites,
+    blacks,
+    vibrance,
+  };
+}
+

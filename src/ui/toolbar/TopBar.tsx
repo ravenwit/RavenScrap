@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  Camera,
   Clapperboard,
   Download,
   Feather,
@@ -51,6 +52,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   const assets = useEditorStore((s) => s.assets);
   const workspaceMode = useEditorStore((s) => s.workspaceMode);
   const storageQuota = useEditorStore((s) => s.storageQuota);
+  const isBusy = useEditorStore((s) => s.isBusy);
+  const snapshotClipDurationSec = useEditorStore((s) => s.snapshotClipDurationSec);
 
   const setWorkspaceMode = useEditorStore((s) => s.setWorkspaceMode);
   const undo = useEditorStore((s) => s.undo);
@@ -58,6 +61,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const setCamera = useEditorStore((s) => s.setCamera);
   const fitCanvasToViewport = useEditorStore((s) => s.fitCanvasToViewport);
   const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+  const snapArtboardToLayer = useEditorStore((s) => s.snapArtboardToLayer);
   const importProjectArchive = useEditorStore((s) => s.importProjectArchive);
   const cleanUnusedStorageMedia = useEditorStore((s) => s.cleanUnusedStorageMedia);
   const newProject = useEditorStore((s) => s.newProject);
@@ -135,7 +139,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </span>
       </div>
 
-      {/* Center: [ Photo Studio | Video Motion ] Switcher + Media Import + Undo/Redo + Zoom */}
+      {/* Center: [ Photo Studio | Video Motion ] Switcher + Media Import + Snap + Undo/Redo + Zoom */}
       <div className="topbar-group">
         <div
           className="workspace-mode-switcher"
@@ -205,6 +209,38 @@ export const TopBar: React.FC<TopBarProps> = ({
           <ImagePlus size={14} />
           <span>
             Add<span className="hide-compact">{workspaceMode === 'video' ? ' Media' : ' Photos'}</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="btn"
+          disabled={isBusy}
+          aria-label={
+            workspaceMode === 'video'
+              ? 'Snap Current Video Frame to New Layer'
+              : 'Snap Artboard to New Layer'
+          }
+          title={
+            workspaceMode === 'video'
+              ? `Snap Current Video Frame (${snapshotClipDurationSec}s clip) to Layer (Cmd/Ctrl+Shift+E) · Shift+Click for Still Image · Alt+Click for Transparent PNG`
+              : 'Snap Current Artboard as New Image Layer (Cmd/Ctrl+Shift+E) · Alt+Click for Transparent Layers Only'
+          }
+          onClick={(e) => {
+            void snapArtboardToLayer({
+              includeBackground: e.altKey ? false : undefined,
+              videoPlacement:
+                workspaceMode === 'video'
+                  ? e.shiftKey
+                    ? 'still'
+                    : 'clip'
+                  : 'still',
+            });
+          }}
+        >
+          <Camera size={14} />
+          <span className="hide-compact">
+            {workspaceMode === 'video' ? 'Snap Frame' : 'Snap'}
           </span>
         </button>
 

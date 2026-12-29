@@ -17,6 +17,7 @@ import {
   maskGradientTool,
   maskObjectTool,
   panHandTool,
+  photoCropTool,
   ripLineTool,
   selectTransformTool,
   shapeCutTool,
@@ -51,6 +52,7 @@ export function registerDefaultPlugins(): void {
 
   // 2. Interactive Studio Tools
   toolRegistry.register(selectTransformTool);
+  toolRegistry.register(photoCropTool);
   toolRegistry.register(ripLineTool);
   toolRegistry.register(freehandCutTool);
   toolRegistry.register(shapeCutTool);

@@ -102,6 +102,18 @@ export interface WandLiveFeedbackOverlay {
   mode: 'replace' | 'add' | 'subtract' | 'intersect';
 }
 
+export interface ActiveCropGizmoOverlay {
+  layerId: string;
+  assetId: string;
+  assetWidth: number;
+  assetHeight: number;
+  /** Transform with live straighten rotation applied (in active workspace coordinates). */
+  liveTransform: Transform2D;
+  rect: { x: number; y: number; width: number; height: number };
+  straightenDeg: number;
+  activeHandle: string | null;
+}
+
 export interface ToolOverlayContext {
   ctx: CanvasRenderingContext2D;
   viewportZoom: number;
@@ -115,6 +127,7 @@ export interface ToolOverlayContext {
   selectedLayers: FragmentLayer[];
   activeGradientGizmo?: ActiveGradientGizmoOverlay | null;
   activeCutoutStampGizmo?: ActiveCutoutStampGizmoOverlay | null;
+  activeCropGizmo?: ActiveCropGizmoOverlay | null;
   wandFeedback?: WandLiveFeedbackOverlay | null;
 }
 

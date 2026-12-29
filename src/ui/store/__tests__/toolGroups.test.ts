@@ -25,12 +25,12 @@ describe('Smart Merged Tool Dock Registry & Store Group State', () => {
     });
   });
 
-  it('registers 8 separate ToolPlugins that collapse into 4 primary dock slots', () => {
+  it('registers 9 separate ToolPlugins that collapse into 5 primary dock slots', () => {
     const allTools = toolRegistry.list();
-    expect(allTools).toHaveLength(8);
+    expect(allTools).toHaveLength(9);
 
     const slots = buildToolDockSlots(allTools);
-    expect(slots).toHaveLength(4);
+    expect(slots).toHaveLength(5);
 
     expect(slots[0]).toMatchObject({
       kind: 'standalone',
@@ -38,34 +38,39 @@ describe('Smart Merged Tool Dock Registry & Store Group State', () => {
     });
 
     expect(slots[1]).toMatchObject({
+      kind: 'standalone',
+      tool: { id: 'photo-crop', shortcut: 'K' },
+    });
+
+    expect(slots[2]).toMatchObject({
       kind: 'group',
       group: 'cut',
       groupLabel: 'Cut',
       groupShortcut: 'C',
     });
-    if (slots[1].kind === 'group') {
-      expect(slots[1].tools.map((t) => t.id)).toEqual([
+    if (slots[2].kind === 'group') {
+      expect(slots[2].tools.map((t) => t.id)).toEqual([
         'rip-line',
         'freehand-cut',
         'shape-cut',
       ]);
     }
 
-    expect(slots[2]).toMatchObject({
+    expect(slots[3]).toMatchObject({
       kind: 'group',
       group: 'mask',
       groupLabel: 'Mask',
       groupShortcut: 'M',
     });
-    if (slots[2].kind === 'group') {
-      expect(slots[2].tools.map((t) => t.id)).toEqual([
+    if (slots[3].kind === 'group') {
+      expect(slots[3].tools.map((t) => t.id)).toEqual([
         'mask-brush',
         'mask-gradient',
         'mask-object',
       ]);
     }
 
-    expect(slots[3]).toMatchObject({
+    expect(slots[4]).toMatchObject({
       kind: 'standalone',
       tool: { id: 'pan-hand', shortcut: 'H' },
     });

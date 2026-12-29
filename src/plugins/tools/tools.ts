@@ -69,6 +69,18 @@ export const selectTransformTool: ToolPlugin = {
   ],
 };
 
+export const photoCropTool: ToolPlugin = {
+  id: 'photo-crop',
+  name: 'Crop & Straighten',
+  shortLabel: 'Crop',
+  description:
+    'Non-destructively crop and straighten photos or video clips with aspect ratio presets, rule-of-thirds grid, and pixel precision (Enter to Apply, Esc to Cancel).',
+  iconName: 'Crop',
+  shortcut: 'K',
+  cursor: 'crosshair',
+  paramsSchema: [],
+};
+
 export const ripLineTool: ToolPlugin = {
   id: 'rip-line',
   name: 'Paper Rip Line',

@@ -1,10 +1,16 @@
 import {
+  TICKS_PER_SECOND,
   cloneColorAdjustments,
   type CanvasConfig,
   type FragmentLayer,
   type ImageAssetMeta,
   type ProjectDocument,
+  type TimelineTrack,
+  type Transform2D,
+  type VideoClip,
 } from '@core/document/types';
+import { syncTimelineWithLayers } from '@core/document/migrations';
+import { ticksPerFrame } from '@core/timeline/timebase';
 import type { DocumentCommand } from './history';
 
 function uid(prefix = 'cmd'): string {
@@ -268,3 +274,159 @@ export function createUpdateCanvasCommand(
     },
   });
 }
+
+/**
+ * Computes a collision-free layer name for an artboard or video-frame snapshot.
+ */
+export function computeNextSnapshotLayerName(
+  existingLayers: readonly FragmentLayer[],
+  options: {
+    sourceMode: 'photo' | 'video';
+    includeBackground: boolean;
+    timecode?: string;
+    videoPlacement?: 'clip' | 'still';
+  }
+): string {
+  const used = new Set(existingLayers.map((l) => l.name));
+
+  if (options.sourceMode === 'video') {
+    const tc = options.timecode || '00:00:00';
+    const prefix = options.videoPlacement === 'still' ? 'Still' : 'Frame';
+    const suffix = options.includeBackground ? '' : ' (Layers)';
+    const base = `${prefix} ${tc}${suffix}`;
+    if (!used.has(base)) return base;
+    let n = 2;
+    while (used.has(`${base} (${n})`)) n++;
+    return `${base} (${n})`;
+  }
+
+  const basePrefix = options.includeBackground ? 'Snapshot' : 'Layers Snap';
+  let n = 1;
+  while (used.has(`${basePrefix} ${n}`)) n++;
+  return `${basePrefix} ${n}`;
+}
+
+/**
+ * Atomically registers a captured snapshot image asset, appends its `FragmentLayer` to the top of
+ * `doc.layers`, and inserts a matching `VideoClip` strictly on top of all existing video tracks
+ * in a single Undo/Redo command.
+ */
+export function createAddSnapshotLayerCommand(params: {
+  doc: ProjectDocument;
+  asset: ImageAssetMeta;
+  layer: FragmentLayer;
+  clipRange?: { inTick: number; outTick: number };
+  syncTransformWithPhoto?: boolean;
+  videoTransform?: Transform2D;
+  label?: string;
+}): { command: DocumentCommand; clipId: string } {
+  const {
+    doc,
+    asset,
+    layer,
+    clipRange,
+    syncTransformWithPhoto = true,
+    videoTransform,
+    label,
+  } = params;
+
+  const syncedBase = syncTimelineWithLayers(doc);
+  const tl = syncedBase.timeline!;
+  const frameStep = Math.max(1, ticksPerFrame(tl.fps));
+
+  const inTick = clipRange ? Math.max(0, Math.round(clipRange.inTick)) : 0;
+  const outTick = clipRange
+    ? Math.max(inTick + frameStep, Math.round(clipRange.outTick))
+    : Math.max(frameStep, Math.round(tl.durationTicks));
+
+  const nextDurationTicks = Math.max(
+    TICKS_PER_SECOND,
+    Math.round(tl.durationTicks),
+    outTick
+  );
+
+  const nextTracks = tl.tracks.slice();
+  const videoTracks = nextTracks.filter((t) => t.kind === 'video');
+  const topTrack = videoTracks[videoTracks.length - 1];
+
+  const topTrackHasOverlap = topTrack
+    ? tl.videoClips.some(
+        (c) => c.trackId === topTrack.id && c.inTick < outTick && c.outTick > inTick
+      )
+    : true;
+
+  const canReuseTop = Boolean(
+    topTrack && topTrack.visible && !topTrack.locked && !topTrackHasOverlap
+  );
+
+  let targetTrackId: string;
+  if (canReuseTop && topTrack) {
+    targetTrackId = topTrack.id;
+  } else {
+    let maxVNum = videoTracks.length;
+    for (const vt of videoTracks) {
+      const m = /^V(\d+)$/i.exec(vt.name.trim());
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed) && parsed > maxVNum) maxVNum = parsed;
+      }
+    }
+    const nextNum = maxVNum + 1;
+    const newTrack: TimelineTrack = {
+      id: `track_v${nextNum}_${Math.random().toString(36).slice(2, 5)}`,
+      kind: 'video',
+      name: `V${nextNum}`,
+      muted: false,
+      solo: false,
+      locked: false,
+      visible: true,
+    };
+    const firstAudioIdx = nextTracks.findIndex((t) => t.kind === 'audio');
+    if (firstAudioIdx >= 0) {
+      nextTracks.splice(firstAudioIdx, 0, newTrack);
+    } else {
+      nextTracks.push(newTrack);
+    }
+    targetTrackId = newTrack.id;
+  }
+
+  const clipId = `vclip_${layer.id}`;
+  const newClip: VideoClip = {
+    id: clipId,
+    trackId: targetTrackId,
+    layerId: layer.id,
+    inTick,
+    outTick,
+    sourceInTick: 0,
+    speed: 1,
+    syncTransformWithPhoto,
+    videoTransform: syncTransformWithPhoto ? undefined : videoTransform,
+    keyframes: {},
+  };
+
+  const afterDoc: ProjectDocument = {
+    ...syncedBase,
+    schemaVersion: 2,
+    assets: {
+      ...syncedBase.assets,
+      [asset.id]: asset,
+    },
+    layers: [...syncedBase.layers, layer],
+    timeline: {
+      ...tl,
+      durationTicks: nextDurationTicks,
+      tracks: nextTracks,
+      videoClips: [...tl.videoClips, newClip],
+    },
+  };
+
+  return {
+    clipId,
+    command: createDocumentPatchCommand({
+      label: label ?? `Snap "${layer.name}"`,
+      beforeDoc: doc,
+      afterDoc,
+    }),
+  };
+}
+

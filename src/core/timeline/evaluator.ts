@@ -4,6 +4,7 @@ import {
   type FragmentLayer,
   type Keyframe,
   type MaskAnimatableChannel,
+  type PhotoToVideoFitMode,
   type Point2D,
   type ProjectDocument,
   type TimelineDocument,
@@ -83,37 +84,71 @@ export interface EvaluatedTimelineFrame {
 }
 
 /**
- * Center-anchored Photo -> Video coordinate bijection.
- * Maps a point at Photo center (W_p/2, H_p/2) cleanly to Video center (W_v/2, H_v/2).
+ * Computes the uniform Photo -> Video framing scale factor `s > 0`:
+ * - `'contain'` (default): `min(Wv/Wp, Hv/Hp)` — entire Photo artboard fits inside Video frame with zero clipping.
+ * - `'cover'`: `max(Wv/Wp, Hv/Hp)` — fills Video frame edge-to-edge full-bleed.
+ * - `'native'`: `1` — keeps 1:1 raw source pixel scale centered.
+ * Whenever `Wv === Wp && Hv === Hp`, all modes evaluate identically to `s = 1`.
+ */
+export function computePhotoToVideoScale(
+  photoWidth: number,
+  photoHeight: number,
+  videoWidth: number,
+  videoHeight: number,
+  fitMode: PhotoToVideoFitMode = 'contain'
+): number {
+  if (fitMode === 'native') return 1;
+  const pw = Math.max(1, photoWidth);
+  const ph = Math.max(1, photoHeight);
+  const vw = Math.max(1, videoWidth);
+  const vh = Math.max(1, videoHeight);
+  if (Math.abs(pw - vw) < 1e-6 && Math.abs(ph - vh) < 1e-6) return 1;
+  const rx = vw / pw;
+  const ry = vh / ph;
+  const scale = fitMode === 'cover' ? Math.max(rx, ry) : Math.min(rx, ry);
+  return Math.max(1e-6, scale);
+}
+
+/**
+ * Center-anchored proportional Photo -> Video coordinate bijection.
+ * Maps every source point `P_p` cleanly to `C_v + s * (P_p - C_p)` preserving all relative scrap positions & seams.
  */
 export function photoTransformToVideoTransform(
   photoTransform: Transform2D,
   photoWidth: number,
   photoHeight: number,
   videoWidth: number,
-  videoHeight: number
+  videoHeight: number,
+  fitMode: PhotoToVideoFitMode = 'contain'
 ): Transform2D {
+  const s = computePhotoToVideoScale(photoWidth, photoHeight, videoWidth, videoHeight, fitMode);
   return {
     ...photoTransform,
-    x: photoTransform.x - photoWidth * 0.5 + videoWidth * 0.5,
-    y: photoTransform.y - photoHeight * 0.5 + videoHeight * 0.5,
+    x: videoWidth * 0.5 + (photoTransform.x - photoWidth * 0.5) * s,
+    y: videoHeight * 0.5 + (photoTransform.y - photoHeight * 0.5) * s,
+    scaleX: photoTransform.scaleX * s,
+    scaleY: photoTransform.scaleY * s,
   };
 }
 
 /**
- * Exact inverse Video -> Photo coordinate bijection (`Push to Photo`).
+ * Exact inverse Video -> Photo coordinate bijection (`Push to Photo` & Video-mode synced rips/crops).
  */
 export function videoTransformToPhotoTransform(
   videoTransform: Transform2D,
   photoWidth: number,
   photoHeight: number,
   videoWidth: number,
-  videoHeight: number
+  videoHeight: number,
+  fitMode: PhotoToVideoFitMode = 'contain'
 ): Transform2D {
+  const s = computePhotoToVideoScale(photoWidth, photoHeight, videoWidth, videoHeight, fitMode);
   return {
     ...videoTransform,
-    x: videoTransform.x - videoWidth * 0.5 + photoWidth * 0.5,
-    y: videoTransform.y - videoHeight * 0.5 + photoHeight * 0.5,
+    x: photoWidth * 0.5 + (videoTransform.x - videoWidth * 0.5) / s,
+    y: photoHeight * 0.5 + (videoTransform.y - videoHeight * 0.5) / s,
+    scaleX: videoTransform.scaleX / s,
+    scaleY: videoTransform.scaleY / s,
   };
 }
 
@@ -125,7 +160,13 @@ export function resolveClipBaseVideoTransform(
   clip: VideoClip,
   layer: FragmentLayer
 ): Transform2D {
-  const tl = doc.timeline ?? createDefaultTimelineDocument(doc.layers, doc.assets);
+  const tl =
+    doc.timeline ??
+    createDefaultTimelineDocument(doc.layers, doc.assets, {
+      width: doc.canvas.width,
+      height: doc.canvas.height,
+      matchCanvasDimensions: true,
+    });
   if (!clip.syncTransformWithPhoto && clip.videoTransform) {
     return { ...clip.videoTransform };
   }
@@ -134,7 +175,8 @@ export function resolveClipBaseVideoTransform(
     doc.canvas.width,
     doc.canvas.height,
     tl.width,
-    tl.height
+    tl.height,
+    tl.photoFitMode ?? 'contain'
   );
 }
 
@@ -414,7 +456,13 @@ export function evaluateVideoFrameAtTick(
   tick: number
 ): EvaluatedTimelineFrame {
   const safeTick = Math.max(0, Math.round(tick));
-  const tl = doc.timeline ?? createDefaultTimelineDocument(doc.layers, doc.assets);
+  const tl =
+    doc.timeline ??
+    createDefaultTimelineDocument(doc.layers, doc.assets, {
+      width: doc.canvas.width,
+      height: doc.canvas.height,
+      matchCanvasDimensions: true,
+    });
 
   const layerById = new Map<string, FragmentLayer>();
   for (const l of doc.layers) {
