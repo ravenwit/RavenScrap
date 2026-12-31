@@ -243,6 +243,28 @@ export interface FragmentLayer {
   layerMask?: LayerMaskConfig;
   /** Optional stack of Lightroom/Photoshop local adjustment brush masks. */
   adjustmentMasks?: AdjustmentMaskLayer[];
+  /** Optional ID of the Photoshop-style LayerGroup containing this layer. */
+  groupId?: string;
+}
+
+/**
+ * Photoshop-style collapsible layer group folder.
+ * Member layers reference this group via `FragmentLayer.groupId` and occupy a contiguous slice
+ * of `ProjectDocument.layers` (bottom-to-top).
+ */
+export interface LayerGroup {
+  id: string;
+  name: string;
+  /** Non-destructive Photo Mode visibility (hides members without mutating their individual flags). */
+  visible: boolean;
+  /** Independent non-destructive Video Mode visibility (defaults to true). */
+  visibleInVideo?: boolean;
+  /** Non-destructive group lock (locks all members without mutating their individual flags). */
+  locked: boolean;
+  /** Collapsed state in the Layers panel tree. */
+  collapsed: boolean;
+  /** Oriented bounding box display angle in radians (tracks collective group rotations & flips). */
+  rotation?: number;
 }
 
 export type MaskAnimatableChannel =
@@ -415,6 +437,8 @@ export interface ProjectDocument {
   assets: Record<string, MediaAssetMeta>;
   /** Ordered bottom-to-top. */
   layers: FragmentLayer[];
+  /** Optional Photoshop-style collapsible layer groups/folders. */
+  groups?: LayerGroup[];
   /** Present in v2; auto-hydrated on load for v1 projects. */
   timeline?: TimelineDocument;
 }

@@ -36,6 +36,19 @@ import {
   syncTimelineWithLayers,
 } from '@core/document/migrations';
 import {
+  createGroupFromLayers,
+  duplicateGroupInDoc,
+  getGroupById,
+  getGroupMemberIds,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
+  moveLayerIntoGroup,
+  removeLayerFromGroup,
+  reorderLayerWithinGroup,
+  reorderTopLevelBlock,
+  ungroupLayersInDoc,
+} from '@core/document/groups';
+import {
   applyCommandWithHistory,
   createHistoryState,
   redoCommand,
@@ -100,6 +113,17 @@ import {
   type FitFrameAction,
 } from '@core/geometry/crop';
 import {
+  alignGroupTransformsToFrame,
+  computeSelectionOBB,
+  fitGroupTransformsToFrame,
+  flipGroupTransforms,
+  resizeGroupTransformsForTargetSize,
+  rotateGroupTransforms,
+  scaleGroupTransformsUniform,
+  translateGroupTransforms,
+  type TransformTargetEntry,
+} from '@core/geometry/groupTransform';
+import {
   performClosedLoopCutout,
   performRipSplit,
   type CutoutMode,
@@ -109,6 +133,16 @@ import {
   computeAutoEnhanceAdjustments,
   isNeutralDevelopSettings,
 } from '@core/imaging/developKernel';
+import {
+  ALL_DEVELOP_MODULES,
+  DEVELOP_MODULE_LIST,
+  createDevelopClipboard,
+  loadDevelopClipboardFromSession,
+  mergeDevelopSettings,
+  saveDevelopClipboardToSession,
+  type DevelopClipboard,
+  type DevelopModuleKey,
+} from '@core/imaging/developClipboard';
 import {
   backgroundRegistry,
   edgeStyleRegistry,
@@ -355,6 +389,8 @@ export interface EditorStoreState {
   fragmentCache: FragmentBitmapCache;
 
   selectedLayerIds: string[];
+  selectedGroupIds: string[];
+  developClipboard: DevelopClipboard | null;
   activeToolId: string;
   lastToolByGroup: Record<ToolGroupId, string>;
   toolParamsById: Record<string, Record<string, unknown>>;
@@ -407,6 +443,7 @@ export interface EditorStoreState {
   toggleBrushPaintErase: () => void;
 
   selectLayers: (ids: string[]) => void;
+  selectGroup: (groupId: string) => void;
   dispatchCommand: (cmd: DocumentCommand) => void;
   undo: () => void;
   redo: () => void;
@@ -416,11 +453,20 @@ export interface EditorStoreState {
   newProject: (name?: string, width?: number, height?: number) => void;
   importProjectArchive: (file: Blob) => Promise<void>;
 
-  // Layer & fragment operations
+  // Layer, Group & fragment operations
   updateLayerTransform: (
     layerId: string,
     updater: (t: Transform2D) => Transform2D,
     coalesceKey?: string
+  ) => void;
+  transformSelectionInteractive: (
+    transformsByLayerId: Record<string, Transform2D>,
+    options?: {
+      label?: string;
+      coalesceKey?: string;
+      groupId?: string;
+      nextGroupRotation?: number;
+    }
   ) => void;
   flipSelectedLayers: (axis: 'x' | 'y') => void;
   rotateSelectedLayers90: (direction: 'cw' | 'ccw') => void;
@@ -433,6 +479,14 @@ export interface EditorStoreState {
     targetPx: number,
     lockAspect: boolean
   ) => void;
+  setSelectionTargetDimension: (
+    axis: 'width' | 'height',
+    targetPx: number,
+    lockAspect: boolean
+  ) => void;
+  setSelectionCenter: (axis: 'x' | 'y', targetVal: number) => void;
+  setSelectionUniformScale: (targetAvgScale: number) => void;
+  setSelectionRotationRad: (targetRad: number) => void;
 
   // Non-destructive interactive Photo Crop & Straighten
   beginCropSession: (layerId?: string) => void;
@@ -445,10 +499,22 @@ export interface EditorStoreState {
   cancelCropSession: () => void;
   resetLayerCrop: (layerId?: string) => void;
 
-  // Quick Develop helpers
+  // Quick Develop helpers & Cross-Target Copy/Paste Develop Settings
   autoEnhanceLayer: (layerId: string) => void;
   resetLayerDevelop: (layerId: string) => void;
   setCompareOriginalLayerId: (layerId: string | null) => void;
+  copyDevelopSettings: (options?: {
+    layerId?: string;
+    adjustmentMaskId?: string | null;
+    modules?: DevelopModuleKey[];
+  }) => boolean;
+  pasteDevelopSettings: (options?: {
+    layerId?: string;
+    layerIds?: string[];
+    adjustmentMaskId?: string | null;
+    modules?: DevelopModuleKey[];
+  }) => boolean;
+  clearDevelopClipboard: () => void;
 
   setLayerEdgeStyle: (layerId: string, styleId: string) => void;
   setLayerEdgeParam: (
@@ -619,6 +685,18 @@ export interface EditorStoreState {
   duplicateSelectedLayer: () => void;
   deleteSelectedLayers: () => void;
   reorderLayer: (fromIndex: number, toIndex: number) => void;
+  reorderLayerDirection: (layerId: string, direction: 'up' | 'down') => void;
+
+  // Photoshop-style Layer Groups
+  groupSelectedLayers: (explicitLayerIds?: string[]) => string | null;
+  ungroupLayers: (groupId?: string) => void;
+  toggleGroupVisibility: (groupId: string) => void;
+  toggleGroupLock: (groupId: string) => void;
+  toggleGroupCollapsed: (groupId: string) => void;
+  renameGroup: (groupId: string, name: string) => void;
+  reorderGroup: (groupId: string, direction: 'up' | 'down') => void;
+  moveLayerToGroup: (layerId: string, targetGroupId: string) => void;
+  removeLayerFromGroup: (layerId: string) => void;
 
   // Canvas config
   setCanvasDimensions: (width: number, height: number) => void;
@@ -1098,6 +1176,150 @@ async function createSamplePhotoBlob(
   return { blob, name: titles[theme] };
 }
 
+function resolveUnlockedSelectionEntries(
+  doc: ProjectDocument,
+  layerIds: readonly string[],
+  workspaceMode: WorkspaceMode,
+  playheadTick: number
+): TransformTargetEntry[] {
+  const idSet = new Set(layerIds);
+  if (workspaceMode === 'video' && doc.timeline) {
+    const evalFrame = evaluateVideoFrameAtTick(doc, playheadTick);
+    const evalByLayerId = new Map(
+      evalFrame.videoClips.map((ev) => [ev.layer.id, ev])
+    );
+    const entries: TransformTargetEntry[] = [];
+    for (const l of doc.layers) {
+      if (!idSet.has(l.id) || isLayerEffectivelyLocked(doc, l)) continue;
+      const ev = evalByLayerId.get(l.id);
+      if (ev) {
+        if (ev.track.locked) continue;
+        entries.push({ id: l.id, mask: l.mask, transform: ev.transform });
+      } else {
+        const clip = doc.timeline.videoClips.find((c) => c.layerId === l.id);
+        if (!clip) continue;
+        const track = doc.timeline.tracks.find((t) => t.id === clip.trackId);
+        if (track?.locked) continue;
+        entries.push({
+          id: l.id,
+          mask: l.mask,
+          transform: resolveClipBaseVideoTransform(doc, clip, l),
+        });
+      }
+    }
+    return entries;
+  }
+
+  return doc.layers
+    .filter((l) => idSet.has(l.id) && !isLayerEffectivelyLocked(doc, l))
+    .map((l) => ({
+      id: l.id,
+      mask: l.mask,
+      transform: l.transform,
+    }));
+}
+
+function buildBatchTransformedDocument(
+  doc: ProjectDocument,
+  workspaceMode: WorkspaceMode,
+  playheadTick: number,
+  transformsByLayerId: Readonly<Record<string, Transform2D>>,
+  groupRotationPatch?: { groupId: string; rotation: number }
+): ProjectDocument {
+  const nextGroups =
+    groupRotationPatch && doc.groups
+      ? doc.groups.map((g) =>
+          g.id === groupRotationPatch.groupId
+            ? { ...g, rotation: groupRotationPatch.rotation }
+            : g
+        )
+      : doc.groups;
+
+  if (workspaceMode === 'video' && doc.timeline) {
+    const tl = doc.timeline;
+    const evalFrame = evaluateVideoFrameAtTick(doc, playheadTick);
+    const evalByClipId = new Map(evalFrame.videoClips.map((ev) => [ev.clip.id, ev]));
+
+    // Map each target layerId to its active clip (or first clip on timeline)
+    const targetClipIdByLayerId = new Map<string, string>();
+    for (const layerId of Object.keys(transformsByLayerId)) {
+      const clip =
+        tl.videoClips.find(
+          (c) => c.layerId === layerId && playheadTick >= c.inTick && playheadTick < c.outTick
+        ) ?? tl.videoClips.find((c) => c.layerId === layerId);
+      if (clip) {
+        targetClipIdByLayerId.set(layerId, clip.id);
+      }
+    }
+
+    const layerById = new Map(doc.layers.map((l) => [l.id, l]));
+    const nextVideoClips = tl.videoClips.map((clip) => {
+      if (targetClipIdByLayerId.get(clip.layerId) !== clip.id) return clip;
+      const nextTransform = transformsByLayerId[clip.layerId];
+      const layer = layerById.get(clip.layerId);
+      if (!nextTransform || !layer || isLayerEffectivelyLocked(doc, layer)) return clip;
+
+      const ev = evalByClipId.get(clip.id);
+      const curTransform = ev ? ev.transform : resolveClipBaseVideoTransform(doc, clip, layer);
+      const nextKf = { ...clip.keyframes };
+      const nextBase: Transform2D = { ...resolveClipBaseVideoTransform(doc, clip, layer) };
+
+      const syncField = (
+        field: 'x' | 'y' | 'scaleX' | 'scaleY' | 'rotation' | 'anchorX' | 'anchorY'
+      ) => {
+        const val = nextTransform[field];
+        if (Math.abs(val - curTransform[field]) < 1e-6) return;
+        if (nextKf[field] && nextKf[field]!.length > 0) {
+          nextKf[field] = upsertKeyframe(nextKf[field], {
+            tick: playheadTick,
+            value: val,
+          });
+        } else {
+          nextBase[field] = val;
+        }
+      };
+
+      syncField('x');
+      syncField('y');
+      syncField('scaleX');
+      syncField('scaleY');
+      syncField('rotation');
+      syncField('anchorX');
+      syncField('anchorY');
+      nextBase.flipX = nextTransform.flipX;
+      nextBase.flipY = nextTransform.flipY;
+
+      return {
+        ...clip,
+        syncTransformWithPhoto: false,
+        videoTransform: nextBase,
+        keyframes: nextKf,
+      };
+    });
+
+    return {
+      ...doc,
+      groups: nextGroups,
+      timeline: {
+        ...tl,
+        videoClips: nextVideoClips,
+      },
+    };
+  }
+
+  const nextLayers = doc.layers.map((l) => {
+    const nextT = transformsByLayerId[l.id];
+    if (!nextT || isLayerEffectivelyLocked(doc, l)) return l;
+    return { ...l, transform: nextT };
+  });
+
+  return {
+    ...doc,
+    layers: nextLayers,
+    groups: nextGroups,
+  };
+}
+
 export const useEditorStore = create<EditorStoreState>((set, get) => ({
   document: createEmptyDocument(),
   history: createHistoryState(60),
@@ -1106,6 +1328,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   fragmentCache: new FragmentBitmapCache(),
 
   selectedLayerIds: [],
+  selectedGroupIds: [],
+  developClipboard: loadDevelopClipboardFromSession(),
   activeToolId: 'select-transform',
   lastToolByGroup: {
     cut: 'rip-line',
@@ -1490,6 +1714,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       : [];
     set((s) => ({
       selectedLayerIds: ids,
+      selectedGroupIds: [],
       selectedClipIds: matchingClipIds,
       selectedKeyframe:
         s.selectedKeyframe && matchingClipIds.includes(s.selectedKeyframe.clipId)
@@ -1505,10 +1730,36 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }));
   },
 
+  selectGroup(groupId) {
+    const doc = get().document;
+    const group = getGroupById(doc, groupId);
+    if (!group) {
+      set({ selectedGroupIds: [], selectedLayerIds: [], selectedClipIds: [] });
+      return;
+    }
+    const memberIds = getGroupMemberIds(doc, groupId);
+    const idSet = new Set(memberIds);
+    const tl = doc.timeline;
+    const matchingClipIds = tl
+      ? tl.videoClips.filter((c) => idSet.has(c.layerId)).map((c) => c.id)
+      : [];
+    set({
+      selectedGroupIds: [groupId],
+      selectedLayerIds: memberIds,
+      selectedClipIds: matchingClipIds,
+      selectedKeyframe: null,
+      activeMaskTarget: { kind: 'global' },
+      activeGradientSession: null,
+      activeCutoutStampSession: null,
+      wandFeedback: null,
+    });
+  },
+
   dispatchCommand(cmd) {
     const { document: doc, history, fragmentCache, videoEdgeCache } = get();
     const result = applyCommandWithHistory(doc, history, cmd);
     const activeIds = new Set(result.doc.layers.map((l) => l.id));
+    const activeGroupIds = new Set((result.doc.groups ?? []).map((g) => g.id));
     fragmentCache.pruneRemovedLayers(activeIds);
     videoEdgeCache.pruneRemovedLayers(activeIds);
 
@@ -1517,16 +1768,24 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       ...(result.doc.timeline?.audioClips.map((a) => a.id) ?? []),
     ]);
 
-    set((s) => ({
-      document: result.doc,
-      history: result.history,
-      selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
-      selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
-      selectedKeyframe:
-        s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
-          ? s.selectedKeyframe
-          : null,
-    }));
+    set((s) => {
+      const nextGroupIds = s.selectedGroupIds.filter((id) => activeGroupIds.has(id));
+      const nextLayerIds =
+        nextGroupIds.length === 1
+          ? getGroupMemberIds(result.doc, nextGroupIds[0])
+          : s.selectedLayerIds.filter((id) => activeIds.has(id));
+      return {
+        document: result.doc,
+        history: result.history,
+        selectedGroupIds: nextGroupIds,
+        selectedLayerIds: nextLayerIds,
+        selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
+        selectedKeyframe:
+          s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
+            ? s.selectedKeyframe
+            : null,
+      };
+    });
 
     scheduleAutoSave(
       () => get().document,
@@ -1540,23 +1799,32 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const res = undoCommand(doc, history);
     if (!res.undone) return;
     const activeIds = new Set(res.doc.layers.map((l) => l.id));
+    const activeGroupIds = new Set((res.doc.groups ?? []).map((g) => g.id));
     fragmentCache.pruneRemovedLayers(activeIds);
     videoEdgeCache.pruneRemovedLayers(activeIds);
     const validClipIds = new Set<string>([
       ...(res.doc.timeline?.videoClips.map((c) => c.id) ?? []),
       ...(res.doc.timeline?.audioClips.map((a) => a.id) ?? []),
     ]);
-    set((s) => ({
-      document: res.doc,
-      history: res.history,
-      brushRenderTick: s.brushRenderTick + 1,
-      selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
-      selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
-      selectedKeyframe:
-        s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
-          ? s.selectedKeyframe
-          : null,
-    }));
+    set((s) => {
+      const nextGroupIds = s.selectedGroupIds.filter((id) => activeGroupIds.has(id));
+      const nextLayerIds =
+        nextGroupIds.length === 1
+          ? getGroupMemberIds(res.doc, nextGroupIds[0])
+          : s.selectedLayerIds.filter((id) => activeIds.has(id));
+      return {
+        document: res.doc,
+        history: res.history,
+        brushRenderTick: s.brushRenderTick + 1,
+        selectedGroupIds: nextGroupIds,
+        selectedLayerIds: nextLayerIds,
+        selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
+        selectedKeyframe:
+          s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
+            ? s.selectedKeyframe
+            : null,
+      };
+    });
     scheduleAutoSave(
       () => get().document,
       (st) => set({ autoSaveStatus: st }),
@@ -1569,23 +1837,32 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const res = redoCommand(doc, history);
     if (!res.redone) return;
     const activeIds = new Set(res.doc.layers.map((l) => l.id));
+    const activeGroupIds = new Set((res.doc.groups ?? []).map((g) => g.id));
     fragmentCache.pruneRemovedLayers(activeIds);
     videoEdgeCache.pruneRemovedLayers(activeIds);
     const validClipIds = new Set<string>([
       ...(res.doc.timeline?.videoClips.map((c) => c.id) ?? []),
       ...(res.doc.timeline?.audioClips.map((a) => a.id) ?? []),
     ]);
-    set((s) => ({
-      document: res.doc,
-      history: res.history,
-      brushRenderTick: s.brushRenderTick + 1,
-      selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
-      selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
-      selectedKeyframe:
-        s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
-          ? s.selectedKeyframe
-          : null,
-    }));
+    set((s) => {
+      const nextGroupIds = s.selectedGroupIds.filter((id) => activeGroupIds.has(id));
+      const nextLayerIds =
+        nextGroupIds.length === 1
+          ? getGroupMemberIds(res.doc, nextGroupIds[0])
+          : s.selectedLayerIds.filter((id) => activeIds.has(id));
+      return {
+        document: res.doc,
+        history: res.history,
+        brushRenderTick: s.brushRenderTick + 1,
+        selectedGroupIds: nextGroupIds,
+        selectedLayerIds: nextLayerIds,
+        selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
+        selectedKeyframe:
+          s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
+            ? s.selectedKeyframe
+            : null,
+      };
+    });
     scheduleAutoSave(
       () => get().document,
       (st) => set({ autoSaveStatus: st }),
@@ -1721,6 +1998,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       history: createHistoryState(60),
       masks: new Map(),
       selectedLayerIds: [],
+      selectedGroupIds: [],
       selectedClipIds: [],
       selectedKeyframe: null,
       playheadTick: 0,
@@ -1776,6 +2054,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         missingMediaAssetIds: missingAssetIds,
         playheadTick: 0,
         selectedKeyframe: null,
+        selectedGroupIds: [],
         selectedLayerIds:
           importedDoc.layers.length > 0
             ? [importedDoc.layers[importedDoc.layers.length - 1].id]
@@ -1816,6 +2095,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   updateLayerTransform(layerId, updater, coalesceKey) {
     const doc = get().document;
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer || isLayerEffectivelyLocked(doc, layer)) return;
     const cmd = createUpdateLayerCommand(
       doc,
       layerId,
@@ -1826,194 +2107,216 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     get().dispatchCommand(cmd);
   },
 
+  transformSelectionInteractive(transformsByLayerId, options) {
+    const { document: doc, workspaceMode, playheadTick } = get();
+    if (Object.keys(transformsByLayerId).length === 0) return;
+
+    const groupRotationPatch =
+      options?.groupId && options.nextGroupRotation !== undefined
+        ? { groupId: options.groupId, rotation: options.nextGroupRotation }
+        : undefined;
+
+    const afterDoc = buildBatchTransformedDocument(
+      doc,
+      workspaceMode,
+      playheadTick,
+      transformsByLayerId,
+      groupRotationPatch
+    );
+
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: options?.label ?? 'Transform Group',
+        coalesceKey: options?.coalesceKey,
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+  },
+
   flipSelectedLayers(axis) {
-    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
     if (selectedLayerIds.length === 0) return;
 
-    if (workspaceMode === 'video' && doc.timeline) {
-      for (const layerId of selectedLayerIds) {
-        const layer = doc.layers.find((l) => l.id === layerId);
-        if (!layer || layer.locked) continue;
-        get().updateVideoTransformInteractive(layerId, (t) => ({
-          ...t,
-          flipX: axis === 'x' ? !t.flipX : t.flipX,
-          flipY: axis === 'y' ? !t.flipY : t.flipY,
-        }));
-      }
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+
+    // Collective group/multi-layer reflection around shared OBB center
+    if (activeGroup || entries.length > 1) {
+      const groupAngle = activeGroup?.rotation ?? 0;
+      const obb = computeSelectionOBB(entries, groupAngle);
+      if (!obb) return;
+      const initMap: Record<string, Transform2D> = {};
+      for (const e of entries) initMap[e.id] = e.transform;
+      const nextMap = flipGroupTransforms(initMap, obb.center, axis);
+      get().transformSelectionInteractive(nextMap, {
+        label: axis === 'x' ? 'Flip Group Horizontal' : 'Flip Group Vertical',
+        groupId: activeGroup?.id,
+        nextGroupRotation: activeGroup ? -groupAngle : undefined,
+      });
       return;
     }
 
-    const setIds = new Set(selectedLayerIds);
-    const afterLayers = doc.layers.map((l) =>
-      setIds.has(l.id) && !l.locked
-        ? {
-            ...l,
-            transform: {
-              ...l.transform,
-              flipX: axis === 'x' ? !l.transform.flipX : l.transform.flipX,
-              flipY: axis === 'y' ? !l.transform.flipY : l.transform.flipY,
-            },
-          }
-        : l
-    );
-    get().dispatchCommand(
-      createDocumentPatchCommand({
-        label: axis === 'x' ? 'Flip Horizontal' : 'Flip Vertical',
-        beforeDoc: doc,
-        afterDoc: { ...doc, layers: afterLayers },
-      })
+    const single = entries[0];
+    const nextTransform: Transform2D = {
+      ...single.transform,
+      flipX: axis === 'x' ? !single.transform.flipX : single.transform.flipX,
+      flipY: axis === 'y' ? !single.transform.flipY : single.transform.flipY,
+    };
+    get().transformSelectionInteractive(
+      { [single.id]: nextTransform },
+      { label: axis === 'x' ? 'Flip Horizontal' : 'Flip Vertical' }
     );
   },
 
   rotateSelectedLayers90(direction) {
-    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
     if (selectedLayerIds.length === 0) return;
     const delta = (direction === 'cw' ? 1 : -1) * (Math.PI / 2);
 
-    if (workspaceMode === 'video' && doc.timeline) {
-      for (const layerId of selectedLayerIds) {
-        const layer = doc.layers.find((l) => l.id === layerId);
-        if (!layer || layer.locked) continue;
-        get().updateVideoTransformInteractive(layerId, (t) => ({
-          ...t,
-          rotation: t.rotation + delta,
-        }));
-      }
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+
+    if (activeGroup || entries.length > 1) {
+      const groupAngle = activeGroup?.rotation ?? 0;
+      const obb = computeSelectionOBB(entries, groupAngle);
+      if (!obb) return;
+      const initMap: Record<string, Transform2D> = {};
+      for (const e of entries) initMap[e.id] = e.transform;
+      const nextMap = rotateGroupTransforms(initMap, obb.center, delta);
+      get().transformSelectionInteractive(nextMap, {
+        label: direction === 'cw' ? 'Rotate Group 90° CW' : 'Rotate Group 90° CCW',
+        groupId: activeGroup?.id,
+        nextGroupRotation: activeGroup ? groupAngle + delta : undefined,
+      });
       return;
     }
 
-    const setIds = new Set(selectedLayerIds);
-    const afterLayers = doc.layers.map((l) =>
-      setIds.has(l.id) && !l.locked
-        ? { ...l, transform: { ...l.transform, rotation: l.transform.rotation + delta } }
-        : l
-    );
-    get().dispatchCommand(
-      createDocumentPatchCommand({
-        label: direction === 'cw' ? 'Rotate 90° CW' : 'Rotate 90° CCW',
-        beforeDoc: doc,
-        afterDoc: { ...doc, layers: afterLayers },
-      })
+    const single = entries[0];
+    get().transformSelectionInteractive(
+      { [single.id]: { ...single.transform, rotation: single.transform.rotation + delta } },
+      { label: direction === 'cw' ? 'Rotate 90° CW' : 'Rotate 90° CCW' }
     );
   },
 
   alignSelectedLayersToFrame(action) {
-    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
     if (selectedLayerIds.length === 0) return;
     const isVideo = workspaceMode === 'video' && Boolean(doc.timeline);
     const frameW = isVideo ? doc.timeline!.width : doc.canvas.width;
     const frameH = isVideo ? doc.timeline!.height : doc.canvas.height;
 
-    if (isVideo) {
-      for (const layerId of selectedLayerIds) {
-        const layer = doc.layers.find((l) => l.id === layerId);
-        if (!layer || layer.locked) continue;
-        get().updateVideoTransformInteractive(layerId, (t) =>
-          computeAlignedTransform(layer.mask, t, frameW, frameH, action)
-        );
-      }
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+
+    if (selectedGroupIds.length > 0 || entries.length > 1) {
+      const nextMap = alignGroupTransformsToFrame(entries, frameW, frameH, action);
+      get().transformSelectionInteractive(nextMap, { label: `Align Group ${action}` });
       return;
     }
 
-    const setIds = new Set(selectedLayerIds);
-    const afterLayers = doc.layers.map((l) =>
-      setIds.has(l.id) && !l.locked
-        ? {
-            ...l,
-            transform: computeAlignedTransform(l.mask, l.transform, frameW, frameH, action),
-          }
-        : l
-    );
-    get().dispatchCommand(
-      createDocumentPatchCommand({
-        label: `Align ${action}`,
-        beforeDoc: doc,
-        afterDoc: { ...doc, layers: afterLayers },
-      })
+    const single = entries[0];
+    get().transformSelectionInteractive(
+      { [single.id]: computeAlignedTransform(single.mask, single.transform, frameW, frameH, action) },
+      { label: `Align ${action}` }
     );
   },
 
   fitSelectedLayersToFrame(action) {
-    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
     if (selectedLayerIds.length === 0) return;
     const isVideo = workspaceMode === 'video' && Boolean(doc.timeline);
     const frameW = isVideo ? doc.timeline!.width : doc.canvas.width;
     const frameH = isVideo ? doc.timeline!.height : doc.canvas.height;
 
-    if (isVideo) {
-      for (const layerId of selectedLayerIds) {
-        const layer = doc.layers.find((l) => l.id === layerId);
-        if (!layer || layer.locked) continue;
-        get().updateVideoTransformInteractive(layerId, (t) =>
-          computeFrameFitTransform(layer.mask, t, frameW, frameH, action)
-        );
-      }
-      return;
-    }
-
-    const setIds = new Set(selectedLayerIds);
-    const afterLayers = doc.layers.map((l) =>
-      setIds.has(l.id) && !l.locked
-        ? {
-            ...l,
-            transform: computeFrameFitTransform(l.mask, l.transform, frameW, frameH, action),
-          }
-        : l
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
     );
+    if (entries.length === 0) return;
+
     const labels: Record<FitFrameAction, string> = {
       fit: 'Fit to Frame',
       fill: 'Fill Frame',
       'actual-size': 'Set 100% Scale',
       reset: 'Reset Transform',
     };
-    get().dispatchCommand(
-      createDocumentPatchCommand({
+
+    if (activeGroup || entries.length > 1) {
+      const { transforms, nextGroupRotation } = fitGroupTransformsToFrame(
+        entries,
+        frameW,
+        frameH,
+        action,
+        activeGroup?.rotation ?? 0
+      );
+      get().transformSelectionInteractive(transforms, {
         label: labels[action],
-        beforeDoc: doc,
-        afterDoc: { ...doc, layers: afterLayers },
-      })
+        groupId: activeGroup?.id,
+        nextGroupRotation: activeGroup ? nextGroupRotation : undefined,
+      });
+      return;
+    }
+
+    const single = entries[0];
+    get().transformSelectionInteractive(
+      { [single.id]: computeFrameFitTransform(single.mask, single.transform, frameW, frameH, action) },
+      { label: labels[action] }
     );
   },
 
   nudgeSelectedLayers(dx, dy) {
-    const { document: doc, selectedLayerIds, workspaceMode } = get();
+    const { document: doc, selectedLayerIds, workspaceMode, playheadTick } = get();
     if (selectedLayerIds.length === 0 || (dx === 0 && dy === 0)) return;
-    const isVideo = workspaceMode === 'video' && Boolean(doc.timeline);
-    const coalesceKey = `nudge:${workspaceMode}:${selectedLayerIds.join(',')}`;
-
-    if (isVideo) {
-      for (const layerId of selectedLayerIds) {
-        const layer = doc.layers.find((l) => l.id === layerId);
-        if (!layer || layer.locked) continue;
-        get().updateVideoTransformInteractive(
-          layerId,
-          (t) => ({ ...t, x: t.x + dx, y: t.y + dy }),
-          `${coalesceKey}:${layerId}`
-        );
-      }
-      return;
-    }
-
-    const setIds = new Set(selectedLayerIds);
-    const afterLayers = doc.layers.map((l) =>
-      setIds.has(l.id) && !l.locked
-        ? { ...l, transform: { ...l.transform, x: l.transform.x + dx, y: l.transform.y + dy } }
-        : l
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
     );
-    get().dispatchCommand(
-      createDocumentPatchCommand({
-        label: 'Nudge Piece',
-        coalesceKey,
-        beforeDoc: doc,
-        afterDoc: { ...doc, layers: afterLayers },
-      })
-    );
+    if (entries.length === 0) return;
+
+    const initMap: Record<string, Transform2D> = {};
+    for (const e of entries) initMap[e.id] = e.transform;
+    const nextMap = translateGroupTransforms(initMap, dx, dy);
+    const coalesceKey = `nudge:${workspaceMode}:${entries.map((e) => e.id).join(',')}`;
+    get().transformSelectionInteractive(nextMap, {
+      label: entries.length > 1 ? 'Nudge Group' : 'Nudge Piece',
+      coalesceKey,
+    });
   },
 
   setLayerTargetDimension(layerId, axis, targetPx, lockAspect) {
     const { document: doc, workspaceMode } = get();
     const layer = doc.layers.find((l) => l.id === layerId);
-    if (!layer || layer.locked) return;
+    if (!layer || isLayerEffectivelyLocked(doc, layer)) return;
 
     if (workspaceMode === 'video' && doc.timeline) {
       get().updateVideoTransformInteractive(
@@ -2031,6 +2334,118 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     );
   },
 
+  setSelectionTargetDimension(axis, targetPx, lockAspect) {
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const nextMap = resizeGroupTransformsForTargetSize(
+      entries,
+      axis,
+      targetPx,
+      lockAspect,
+      activeGroup?.rotation ?? 0
+    );
+    get().transformSelectionInteractive(nextMap, {
+      label: `Resize Group ${axis}`,
+      coalesceKey: `gsize:${activeGroup?.id ?? 'multi'}:${axis}`,
+    });
+  },
+
+  setSelectionCenter(axis, targetVal) {
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
+    if (!Number.isFinite(targetVal)) return;
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const obb = computeSelectionOBB(entries, activeGroup?.rotation ?? 0);
+    if (!obb) return;
+    const dx = axis === 'x' ? targetVal - obb.center[0] : 0;
+    const dy = axis === 'y' ? targetVal - obb.center[1] : 0;
+    const initMap: Record<string, Transform2D> = {};
+    for (const e of entries) initMap[e.id] = e.transform;
+    const nextMap = translateGroupTransforms(initMap, dx, dy);
+    get().transformSelectionInteractive(nextMap, {
+      label: `Move Group ${axis.toUpperCase()}`,
+      coalesceKey: `gpos:${activeGroup?.id ?? 'multi'}:${axis}`,
+    });
+  },
+
+  setSelectionUniformScale(targetAvgScale) {
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
+    if (!Number.isFinite(targetAvgScale) || targetAvgScale <= 0) return;
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const obb = computeSelectionOBB(entries, activeGroup?.rotation ?? 0);
+    if (!obb) return;
+
+    const avgScale =
+      entries.reduce((sum, e) => sum + (e.transform.scaleX + e.transform.scaleY) * 0.5, 0) /
+      entries.length;
+    if (avgScale <= 1e-6) return;
+    const ratio = targetAvgScale / avgScale;
+
+    const initMap: Record<string, Transform2D> = {};
+    for (const e of entries) initMap[e.id] = e.transform;
+    const nextMap = scaleGroupTransformsUniform(initMap, obb.center, ratio);
+    get().transformSelectionInteractive(nextMap, {
+      label: 'Scale Group',
+      coalesceKey: `gscale:${activeGroup?.id ?? 'multi'}`,
+    });
+  },
+
+  setSelectionRotationRad(targetRad) {
+    const { document: doc, selectedLayerIds, selectedGroupIds, workspaceMode, playheadTick } =
+      get();
+    if (!Number.isFinite(targetRad)) return;
+    const entries = resolveUnlockedSelectionEntries(
+      doc,
+      selectedLayerIds,
+      workspaceMode,
+      playheadTick
+    );
+    if (entries.length === 0) return;
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const currentRot = activeGroup?.rotation ?? 0;
+    const delta = targetRad - currentRot;
+    if (Math.abs(delta) < 1e-6) return;
+
+    const obb = computeSelectionOBB(entries, currentRot);
+    if (!obb) return;
+    const initMap: Record<string, Transform2D> = {};
+    for (const e of entries) initMap[e.id] = e.transform;
+    const nextMap = rotateGroupTransforms(initMap, obb.center, delta);
+    get().transformSelectionInteractive(nextMap, {
+      label: 'Rotate Group',
+      coalesceKey: `grot:${activeGroup?.id ?? 'multi'}`,
+      groupId: activeGroup?.id,
+      nextGroupRotation: activeGroup ? targetRad : undefined,
+    });
+  },
+
   beginCropSession(explicitLayerId) {
     const {
       document: doc,
@@ -2042,16 +2457,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
     let target: FragmentLayer | undefined;
     if (explicitLayerId) {
-      target = doc.layers.find((l) => l.id === explicitLayerId && !l.locked);
+      target = doc.layers.find(
+        (l) => l.id === explicitLayerId && !isLayerEffectivelyLocked(doc, l)
+      );
     }
     if (!target && selectedLayerIds.length > 0) {
       const id = selectedLayerIds[selectedLayerIds.length - 1];
-      target = doc.layers.find((l) => l.id === id && !l.locked);
+      target = doc.layers.find((l) => l.id === id && !isLayerEffectivelyLocked(doc, l));
     }
     if (!target) {
       for (let i = doc.layers.length - 1; i >= 0; i--) {
         const l = doc.layers[i];
-        if (!l.locked && (workspaceMode === 'video' ? l.visibleInVideo !== false : l.visible)) {
+        if (
+          !isLayerEffectivelyLocked(doc, l) &&
+          isLayerEffectivelyVisible(doc, l, workspaceMode)
+        ) {
           target = l;
           break;
         }
@@ -2363,6 +2783,216 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   setCompareOriginalLayerId(layerId) {
     set({ compareOriginalLayerId: layerId });
+  },
+
+  copyDevelopSettings(options) {
+    const { document: doc, selectedLayerIds, activeMaskTarget } = get();
+    const targetLayerId =
+      options?.layerId ??
+      (selectedLayerIds.length > 0 ? selectedLayerIds[selectedLayerIds.length - 1] : undefined);
+    if (!targetLayerId) {
+      get().pushToast('Select a layer or adjustment mask to copy Develop settings', 'info');
+      return false;
+    }
+    const layer = doc.layers.find((l) => l.id === targetLayerId);
+    if (!layer) return false;
+
+    const resolvedMaskId =
+      options?.adjustmentMaskId !== undefined
+        ? options.adjustmentMaskId
+        : activeMaskTarget.kind === 'adjustment-mask'
+          ? activeMaskTarget.id
+          : null;
+
+    let sourceSettings: ColorAdjustments;
+    let sourceLabel: string;
+    if (resolvedMaskId) {
+      const am = (layer.adjustmentMasks ?? []).find((m) => m.id === resolvedMaskId);
+      if (!am) return false;
+      sourceSettings = normalizeColorAdjustments(am.develop);
+      sourceLabel = `${layer.name} · ${am.name}`;
+    } else {
+      sourceSettings = normalizeColorAdjustments(layer.appearance.color);
+      sourceLabel = layer.name;
+    }
+
+    const clipboard = createDevelopClipboard({
+      settings: sourceSettings,
+      sourceLabel,
+      modules: options?.modules,
+    });
+    set({ developClipboard: clipboard });
+    saveDevelopClipboardToSession(clipboard);
+
+    const modScope =
+      clipboard.includedModules.length === ALL_DEVELOP_MODULES.length
+        ? 'Develop settings'
+        : clipboard.includedModules.length === 1
+          ? (DEVELOP_MODULE_LIST.find((m) => m.key === clipboard.includedModules[0])?.label ??
+              'Develop module')
+          : `${clipboard.includedModules.length} Develop modules`;
+    get().pushToast(`Copied ${modScope} from "${sourceLabel}"`, 'success');
+    return true;
+  },
+
+  pasteDevelopSettings(options) {
+    const {
+      document: doc,
+      selectedLayerIds,
+      selectedGroupIds,
+      activeMaskTarget,
+      developClipboard,
+    } = get();
+
+    if (!developClipboard) {
+      get().pushToast('Copy Develop settings from a layer or mask first', 'info');
+      return false;
+    }
+
+    const modules: DevelopModuleKey[] =
+      options?.modules && options.modules.length > 0
+        ? options.modules
+        : developClipboard.includedModules;
+
+    if (modules.length === 0) {
+      get().pushToast('Choose at least one Develop module to paste', 'info');
+      return false;
+    }
+
+    // 1. Explicit or active Local Adjustment Mask paste target
+    const wantsMaskPaste =
+      options?.adjustmentMaskId !== undefined
+        ? options.adjustmentMaskId !== null
+        : !options?.layerIds &&
+          selectedGroupIds.length === 0 &&
+          selectedLayerIds.length === 1 &&
+          activeMaskTarget.kind === 'adjustment-mask';
+
+    if (wantsMaskPaste) {
+      const targetLayerId =
+        options?.layerId ??
+        (selectedLayerIds.length > 0 ? selectedLayerIds[selectedLayerIds.length - 1] : undefined);
+      const maskId =
+        options?.adjustmentMaskId ??
+        (activeMaskTarget.kind === 'adjustment-mask' ? activeMaskTarget.id : null);
+      if (!targetLayerId || !maskId) return false;
+
+      const targetLayer = doc.layers.find((l) => l.id === targetLayerId);
+      if (!targetLayer) return false;
+      if (isLayerEffectivelyLocked(doc, targetLayer)) {
+        get().pushToast(`"${targetLayer.name}" is locked — unlock to paste Develop`, 'warning');
+        return false;
+      }
+      const targetMask = (targetLayer.adjustmentMasks ?? []).find((m) => m.id === maskId);
+      if (!targetMask) return false;
+
+      get().dispatchCommand(
+        createUpdateLayerCommand(
+          doc,
+          targetLayer.id,
+          (l) => ({
+            ...l,
+            adjustmentMasks: (l.adjustmentMasks ?? []).map((am) =>
+              am.id === maskId
+                ? {
+                    ...am,
+                    develop: mergeDevelopSettings(
+                      normalizeColorAdjustments(am.develop),
+                      developClipboard.settings,
+                      modules
+                    ),
+                  }
+                : am
+            ),
+          }),
+          `Paste Develop to "${targetMask.name}"`
+        )
+      );
+      set((s) => ({
+        compareOriginalLayerId:
+          s.compareOriginalLayerId === targetLayer.id ? null : s.compareOriginalLayerId,
+      }));
+      get().pushToast(`Pasted Develop to mask "${targetMask.name}"`, 'success');
+      return true;
+    }
+
+    // 2. Batch paste (explicit layerIds, selected Group, or multi-selection) or single layer
+    const candidateIds =
+      options?.layerIds && options.layerIds.length > 0
+        ? options.layerIds
+        : options?.layerId
+          ? [options.layerId]
+          : selectedLayerIds;
+
+    if (candidateIds.length === 0) {
+      get().pushToast('Select a layer, group, or mask to paste Develop settings', 'info');
+      return false;
+    }
+
+    const candidateSet = new Set(candidateIds);
+    const unlockedTargets = doc.layers.filter(
+      (l) => candidateSet.has(l.id) && !isLayerEffectivelyLocked(doc, l)
+    );
+    if (unlockedTargets.length === 0) {
+      get().pushToast('Selected layer(s) are locked — unlock to paste Develop', 'warning');
+      return false;
+    }
+
+    const unlockedSet = new Set(unlockedTargets.map((l) => l.id));
+    const afterLayers = doc.layers.map((l) =>
+      unlockedSet.has(l.id)
+        ? {
+            ...l,
+            appearance: {
+              ...l.appearance,
+              color: mergeDevelopSettings(
+                normalizeColorAdjustments(l.appearance.color),
+                developClipboard.settings,
+                modules
+              ),
+            },
+          }
+        : l
+    );
+
+    const activeGroup =
+      !options?.layerId && !options?.layerIds && selectedGroupIds.length === 1
+        ? getGroupById(doc, selectedGroupIds[0])
+        : undefined;
+    const label =
+      unlockedTargets.length === 1
+        ? `Paste Develop to "${unlockedTargets[0].name}"`
+        : activeGroup
+          ? `Paste Develop to "${activeGroup.name}"`
+          : `Paste Develop to ${unlockedTargets.length} Layers`;
+
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label,
+        beforeDoc: doc,
+        afterDoc: { ...doc, layers: afterLayers },
+      })
+    );
+    set((s) => ({
+      compareOriginalLayerId:
+        s.compareOriginalLayerId && unlockedSet.has(s.compareOriginalLayerId)
+          ? null
+          : s.compareOriginalLayerId,
+    }));
+    get().pushToast(
+      unlockedTargets.length === 1
+        ? `Pasted Develop to "${unlockedTargets[0].name}"`
+        : activeGroup
+          ? `Pasted Develop to ${unlockedTargets.length} layers in "${activeGroup.name}"`
+          : `Pasted Develop to ${unlockedTargets.length} layers`,
+      'success'
+    );
+    return true;
+  },
+
+  clearDevelopClipboard() {
+    set({ developClipboard: null });
+    saveDevelopClipboardToSession(null);
   },
 
   setLayerEdgeStyle(layerId, styleId) {
@@ -2825,7 +3455,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   beginBrushSession(layerId, preferKindWhenGlobal) {
     const state = get();
     let layer = state.document.layers.find((l) => l.id === layerId);
-    if (!layer || layer.locked || !layer.visible) return null;
+    if (
+      !layer ||
+      isLayerEffectivelyLocked(state.document, layer) ||
+      !isLayerEffectivelyVisible(state.document, layer, state.workspaceMode)
+    ) {
+      return null;
+    }
 
     if (state.activeGradientSession || state.activeCutoutStampSession) {
       set({ activeGradientSession: null, activeCutoutStampSession: null });
@@ -2981,7 +3617,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         const layer = state.document.layers.find((l) => l.id === layerId);
         const mask = state.masks.get(existingGrad.maskId);
         const asset = layer ? state.assets.get(layer.assetId) : undefined;
-        if (layer && !layer.locked && layer.visible && mask && asset) {
+        if (
+          layer &&
+          !isLayerEffectivelyLocked(state.document, layer) &&
+          isLayerEffectivelyVisible(state.document, layer, state.workspaceMode) &&
+          mask &&
+          asset
+        ) {
           const stepBeforeCanvas = cloneMaskCanvas(mask.canvas);
           const stepBeforeSession: ActiveGradientSession = {
             ...existingGrad,
@@ -3552,7 +4194,15 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const layer = state.document.layers.find((l) => l.id === sess.targetLayerId);
     const mask = state.masks.get(sess.maskId);
     const asset = layer ? state.assets.get(layer.assetId) : undefined;
-    if (!layer || layer.locked || !layer.visible || !mask || !asset) return null;
+    if (
+      !layer ||
+      isLayerEffectivelyLocked(state.document, layer) ||
+      !isLayerEffectivelyVisible(state.document, layer, state.workspaceMode) ||
+      !mask ||
+      !asset
+    ) {
+      return null;
+    }
 
     const stepBeforeCanvas = cloneMaskCanvas(mask.canvas);
     const stepBeforeSession: ActiveCutoutStampSession = { ...sess };
@@ -3891,7 +4541,27 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   duplicateSelectedLayer() {
-    const { document: doc, selectedLayerIds } = get();
+    const { document: doc, selectedLayerIds, selectedGroupIds } = get();
+
+    // Duplicate entire Group + all its members atomically when a Group is selected
+    if (selectedGroupIds.length === 1) {
+      const origGroup = getGroupById(doc, selectedGroupIds[0]);
+      if (origGroup) {
+        const res = duplicateGroupInDoc(doc, origGroup.id);
+        if (!res.newGroup) return;
+        const synced = syncTimelineWithLayers(res.doc);
+        get().dispatchCommand(
+          createDocumentPatchCommand({
+            label: `Duplicate "${origGroup.name}"`,
+            beforeDoc: doc,
+            afterDoc: synced,
+          })
+        );
+        get().selectGroup(res.newGroup.id);
+        return;
+      }
+    }
+
     if (selectedLayerIds.length === 0) return;
     const targetId = selectedLayerIds[selectedLayerIds.length - 1];
     const newId = `layer_dup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -3916,23 +4586,33 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const matchingClip = get().document.timeline?.videoClips.find((c) => c.layerId === newId);
     set({
       selectedLayerIds: [newId],
+      selectedGroupIds: [],
       selectedClipIds: matchingClip ? [matchingClip.id] : [],
       activeMaskTarget: { kind: 'global' },
     });
   },
 
   deleteSelectedLayers() {
-    const { document: doc, selectedLayerIds } = get();
+    const { document: doc, selectedLayerIds, selectedGroupIds } = get();
     if (selectedLayerIds.length === 0) return;
     const unlockedIds = doc.layers
-      .filter((l) => selectedLayerIds.includes(l.id) && !l.locked)
+      .filter((l) => selectedLayerIds.includes(l.id) && !isLayerEffectivelyLocked(doc, l))
       .map((l) => l.id);
-    if (unlockedIds.length === 0) return;
+    if (unlockedIds.length === 0) {
+      get().pushToast('Selected layer(s) are locked — unlock before deleting', 'warning');
+      return;
+    }
+    const activeGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
     const rawAfter = createDeleteLayersCommand(doc, unlockedIds).execute(doc);
     const synced = syncTimelineWithLayers(rawAfter);
     get().dispatchCommand(
       createDocumentPatchCommand({
-        label: unlockedIds.length === 1 ? 'Delete Piece' : `Delete ${unlockedIds.length} Pieces`,
+        label: activeGroup
+          ? `Delete "${activeGroup.name}"`
+          : unlockedIds.length === 1
+            ? 'Delete Piece'
+            : `Delete ${unlockedIds.length} Pieces`,
         beforeDoc: doc,
         afterDoc: synced,
       })
@@ -3942,6 +4622,193 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   reorderLayer(fromIndex, toIndex) {
     const doc = get().document;
     get().dispatchCommand(createReorderLayersCommand(doc, fromIndex, toIndex));
+  },
+
+  reorderLayerDirection(layerId, direction) {
+    const doc = get().document;
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer) return;
+    const afterDoc = layer.groupId
+      ? reorderLayerWithinGroup(doc, layerId, direction)
+      : reorderTopLevelBlock(doc, { kind: 'layer', layerId }, direction);
+    if (afterDoc === doc) return;
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Reorder "${layer.name}"`,
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+  },
+
+  groupSelectedLayers(explicitLayerIds) {
+    const { document: doc, selectedLayerIds } = get();
+    const targetIds = explicitLayerIds ?? selectedLayerIds;
+    if (targetIds.length === 0) {
+      get().pushToast('Select one or more layers to group', 'info');
+      return null;
+    }
+    const res = createGroupFromLayers(doc, targetIds);
+    if (!res.group) return null;
+
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Group Layers into "${res.group.name}"`,
+        beforeDoc: doc,
+        afterDoc: res.doc,
+      })
+    );
+    get().selectGroup(res.group.id);
+    get().pushToast(
+      `Grouped ${res.memberIds.length} layer${res.memberIds.length > 1 ? 's' : ''} into "${res.group.name}"`,
+      'success'
+    );
+    return res.group.id;
+  },
+
+  ungroupLayers(explicitGroupId) {
+    const { document: doc, selectedGroupIds, selectedLayerIds } = get();
+    let groupId = explicitGroupId ?? (selectedGroupIds.length === 1 ? selectedGroupIds[0] : undefined);
+    if (!groupId && selectedLayerIds.length > 0) {
+      const primary = doc.layers.find(
+        (l) => l.id === selectedLayerIds[selectedLayerIds.length - 1]
+      );
+      groupId = primary?.groupId;
+    }
+    if (!groupId) return;
+    const group = getGroupById(doc, groupId);
+    if (!group) return;
+
+    const { doc: afterDoc, releasedLayerIds } = ungroupLayersInDoc(doc, groupId);
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Ungroup "${group.name}"`,
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+    get().selectLayers(releasedLayerIds);
+    get().pushToast(`Ungrouped "${group.name}"`, 'info');
+  },
+
+  toggleGroupVisibility(groupId) {
+    const { document: doc, workspaceMode } = get();
+    const group = getGroupById(doc, groupId);
+    if (!group) return;
+    const nextGroups = (doc.groups ?? []).map((g) => {
+      if (g.id !== groupId) return g;
+      if (workspaceMode === 'video') {
+        return { ...g, visibleInVideo: !(g.visibleInVideo ?? true) };
+      }
+      return { ...g, visible: !g.visible };
+    });
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label:
+          workspaceMode === 'video'
+            ? `Toggle Video Visibility "${group.name}"`
+            : `Toggle Visibility "${group.name}"`,
+        beforeDoc: doc,
+        afterDoc: { ...doc, groups: nextGroups },
+      })
+    );
+  },
+
+  toggleGroupLock(groupId) {
+    const doc = get().document;
+    const group = getGroupById(doc, groupId);
+    if (!group) return;
+    const nextGroups = (doc.groups ?? []).map((g) =>
+      g.id === groupId ? { ...g, locked: !g.locked } : g
+    );
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: group.locked ? `Unlock "${group.name}"` : `Lock "${group.name}"`,
+        beforeDoc: doc,
+        afterDoc: { ...doc, groups: nextGroups },
+      })
+    );
+  },
+
+  toggleGroupCollapsed(groupId) {
+    const doc = get().document;
+    const group = getGroupById(doc, groupId);
+    if (!group) return;
+    const nextGroups = (doc.groups ?? []).map((g) =>
+      g.id === groupId ? { ...g, collapsed: !g.collapsed } : g
+    );
+    set({
+      document: {
+        ...doc,
+        groups: nextGroups,
+      },
+    });
+    scheduleAutoSave(
+      () => get().document,
+      (st) => set({ autoSaveStatus: st }),
+      (msg) => get().pushToast(msg, 'warning')
+    );
+  },
+
+  renameGroup(groupId, name) {
+    const doc = get().document;
+    const group = getGroupById(doc, groupId);
+    if (!group) return;
+    const nextGroups = (doc.groups ?? []).map((g) =>
+      g.id === groupId ? { ...g, name } : g
+    );
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: 'Rename Group',
+        coalesceKey: `renameGroup:${groupId}`,
+        beforeDoc: doc,
+        afterDoc: { ...doc, groups: nextGroups },
+      })
+    );
+  },
+
+  reorderGroup(groupId, direction) {
+    const doc = get().document;
+    const group = getGroupById(doc, groupId);
+    if (!group) return;
+    const afterDoc = reorderTopLevelBlock(doc, { kind: 'group', groupId }, direction);
+    if (afterDoc === doc) return;
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Reorder "${group.name}"`,
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+  },
+
+  moveLayerToGroup(layerId, targetGroupId) {
+    const doc = get().document;
+    const layer = doc.layers.find((l) => l.id === layerId);
+    const group = getGroupById(doc, targetGroupId);
+    if (!layer || !group || layer.groupId === targetGroupId) return;
+    const afterDoc = moveLayerIntoGroup(doc, layerId, targetGroupId);
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Move "${layer.name}" into "${group.name}"`,
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
+  },
+
+  removeLayerFromGroup(layerId) {
+    const doc = get().document;
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer || !layer.groupId) return;
+    const afterDoc = removeLayerFromGroup(doc, layerId);
+    get().dispatchCommand(
+      createDocumentPatchCommand({
+        label: `Remove "${layer.name}" from Group`,
+        beforeDoc: doc,
+        afterDoc,
+      })
+    );
   },
 
   setCanvasDimensions(width, height) {
@@ -4028,20 +4895,23 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           .filter(
             (ev) =>
               selectedLayerIds.includes(ev.layer.id) &&
-              !ev.layer.locked &&
+              !isLayerEffectivelyLocked(doc, ev.layer) &&
               !ev.track.locked
           )
           .map((ev) => ev.layer)
       : doc.layers.filter(
-          (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
+          (l) =>
+            selectedLayerIds.includes(l.id) &&
+            isLayerEffectivelyVisible(doc, l, 'photo') &&
+            !isLayerEffectivelyLocked(doc, l)
         );
 
     if (candidateLayers.length === 0) {
       const midX = canvasLoop.reduce((s, p) => s + p[0], 0) / canvasLoop.length;
       const midY = canvasLoop.reduce((s, p) => s + p[1], 0) / canvasLoop.length;
       const hit = isVideo && evalFrame
-        ? (hitTestVideoClips(evalFrame, [midX, midY])?.layer ??
-            canvasLoop.map((pt) => hitTestVideoClips(evalFrame, pt)?.layer).find(Boolean) ??
+        ? (hitTestVideoClips(evalFrame, [midX, midY], false, doc)?.layer ??
+            canvasLoop.map((pt) => hitTestVideoClips(evalFrame, pt, false, doc)?.layer).find(Boolean) ??
             null)
         : (hitTestLayers(doc, [midX, midY]) ??
             canvasLoop.map((pt) => hitTestLayers(doc, pt)).find(Boolean) ??
@@ -4184,21 +5054,26 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     if (scope === 'all-hit') {
       targets = isVideo
         ? (evalFrame?.videoClips ?? [])
-            .filter((ev) => !ev.layer.locked && !ev.track.locked)
+            .filter((ev) => !isLayerEffectivelyLocked(doc, ev.layer) && !ev.track.locked)
             .map((ev) => ev.layer)
-        : doc.layers.filter((l) => l.visible && !l.locked);
+        : doc.layers.filter(
+            (l) => isLayerEffectivelyVisible(doc, l, 'photo') && !isLayerEffectivelyLocked(doc, l)
+          );
     } else {
       const selectedUnlocked = isVideo
         ? (evalFrame?.videoClips ?? [])
             .filter(
               (ev) =>
                 selectedLayerIds.includes(ev.layer.id) &&
-                !ev.layer.locked &&
+                !isLayerEffectivelyLocked(doc, ev.layer) &&
                 !ev.track.locked
             )
             .map((ev) => ev.layer)
         : doc.layers.filter(
-            (l) => selectedLayerIds.includes(l.id) && l.visible && !l.locked
+            (l) =>
+              selectedLayerIds.includes(l.id) &&
+              isLayerEffectivelyVisible(doc, l, 'photo') &&
+              !isLayerEffectivelyLocked(doc, l)
           );
       if (selectedUnlocked.length > 0) {
         targets = selectedUnlocked;
@@ -4323,7 +5198,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
             .reverse()
             .filter(
               (ev) =>
-                !ev.layer.locked &&
+                !isLayerEffectivelyLocked(doc, ev.layer) &&
                 !ev.track.locked &&
                 !targets.some((t) => t.id === ev.layer.id)
             )
@@ -4331,7 +5206,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         : doc.layers
             .slice()
             .reverse()
-            .filter((l) => l.visible && !l.locked && !targets.some((t) => t.id === l.id));
+            .filter(
+              (l) =>
+                isLayerEffectivelyVisible(doc, l, 'photo') &&
+                !isLayerEffectivelyLocked(doc, l) &&
+                !targets.some((t) => t.id === l.id)
+            );
       for (const candidate of otherUnlocked) {
         if (trySplitTargets([candidate])) {
           didSplit = true;
@@ -4422,7 +5302,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
     if (sourceMode === 'photo') {
       const hasVisibleLayers = docSnapshot.layers.some(
-        (l) => l.visible && currentAssets.has(l.assetId)
+        (l) => isLayerEffectivelyVisible(docSnapshot, l, 'photo') && currentAssets.has(l.assetId)
       );
       if (!hasOpaqueBackdrop && !hasVisibleLayers) {
         get().pushToast(
@@ -4604,6 +5484,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
       set((s) => ({
         selectedLayerIds: [layer.id],
+        selectedGroupIds: [],
         selectedClipIds: [clipId],
         activeMaskTarget: { kind: 'global' },
         activeGradientSession: null,
@@ -4927,6 +5808,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set((s) => ({
       selectedClipIds: clipIds,
       selectedLayerIds: layerIds,
+      selectedGroupIds: [],
       selectedKeyframe:
         s.selectedKeyframe && clipIds.includes(s.selectedKeyframe.clipId)
           ? s.selectedKeyframe

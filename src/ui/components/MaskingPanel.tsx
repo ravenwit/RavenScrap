@@ -5,7 +5,9 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardPaste,
   Contrast,
+  Copy,
   Eye,
   EyeOff,
   Lasso,
@@ -21,6 +23,10 @@ import {
   Trash2,
   WandSparkles,
 } from 'lucide-react';
+import {
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
+} from '@core/document/groups';
 import type { FragmentLayer, Point2D } from '@core/document/types';
 import { getFragmentCanvasBounds, polygonArea } from '@core/geometry/polygon';
 import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
@@ -56,8 +62,11 @@ const BOOLEAN_MODE_DESCRIPTIONS: Record<MaskBooleanMode, string> = {
 };
 
 export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
-  const docAssets = useEditorStore((s) => s.document.assets);
-  const docLayers = useEditorStore((s) => s.document.layers);
+  const doc = useEditorStore((s) => s.document);
+  const docAssets = doc.assets;
+  const docLayers = doc.layers;
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  const developClipboard = useEditorStore((s) => s.developClipboard);
   const assets = useEditorStore((s) => s.assets);
   const masks = useEditorStore((s) => s.masks);
   const activeMaskTarget = useEditorStore((s) => s.activeMaskTarget);
@@ -82,6 +91,8 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
   );
   const toggleMaskOverlay = useEditorStore((s) => s.toggleMaskOverlay);
   const toggleLayerVisibility = useEditorStore((s) => s.toggleLayerVisibility);
+  const copyDevelopSettings = useEditorStore((s) => s.copyDevelopSettings);
+  const pasteDevelopSettings = useEditorStore((s) => s.pasteDevelopSettings);
 
   const ensureLayerTransparencyMask = useEditorStore((s) => s.ensureLayerTransparencyMask);
   const removeLayerTransparencyMask = useEditorStore((s) => s.removeLayerTransparencyMask);
@@ -222,7 +233,12 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
   );
 
   const castQuickGradientPreset = (preset: QuickGradientPreset) => {
-    if (layer.locked || !layer.visible) return;
+    if (
+      isLayerEffectivelyLocked(doc, layer) ||
+      !isLayerEffectivelyVisible(doc, layer, workspaceMode)
+    ) {
+      return;
+    }
     const b = getFragmentCanvasBounds(layer.mask, layer.transform);
     const cx = (b.minX + b.maxX) * 0.5;
     const cy = (b.minY + b.maxY) * 0.5;
@@ -1004,6 +1020,41 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
                     <button
                       type="button"
                       className="icon-toggle"
+                      aria-label={`Copy Develop settings from ${am.name}`}
+                      title={`Copy Develop settings from "${am.name}"`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        copyDevelopSettings({
+                          layerId: layer.id,
+                          adjustmentMaskId: am.id,
+                        });
+                      }}
+                    >
+                      <Copy size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-toggle ${developClipboard ? 'paste-ready-icon' : ''}`}
+                      disabled={!developClipboard}
+                      aria-label={`Paste Develop settings to ${am.name}`}
+                      title={
+                        developClipboard
+                          ? `Paste Develop from "${developClipboard.sourceLabel}" onto "${am.name}"`
+                          : 'Copy Develop settings from any layer or mask first'
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        pasteDevelopSettings({
+                          layerId: layer.id,
+                          adjustmentMaskId: am.id,
+                        });
+                      }}
+                    >
+                      <ClipboardPaste size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-toggle"
                       title="Invert Mask"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1045,12 +1096,48 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({ layer }) => {
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        style={{ width: '100%', marginBottom: 10 }}
+                        style={{ width: '100%', marginBottom: 6 }}
                         onClick={() => setInspectorTab('develop')}
                       >
                         <Sliders size={13} />
                         <span>Adjust Tone, Curves & Color →</span>
                       </button>
+
+                      <div className="develop-copy-paste-bar" style={{ marginBottom: 10 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={`Copy Develop settings from "${am.name}"`}
+                          onClick={() =>
+                            copyDevelopSettings({
+                              layerId: layer.id,
+                              adjustmentMaskId: am.id,
+                            })
+                          }
+                        >
+                          <Copy size={12} />
+                          <span>Copy Dev</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${developClipboard ? 'btn-paste-ready' : ''}`}
+                          disabled={!developClipboard}
+                          title={
+                            developClipboard
+                              ? `Paste Develop from "${developClipboard.sourceLabel}" onto "${am.name}"`
+                              : 'Copy Develop settings from any layer or mask first'
+                          }
+                          onClick={() =>
+                            pasteDevelopSettings({
+                              layerId: layer.id,
+                              adjustmentMaskId: am.id,
+                            })
+                          }
+                        >
+                          <ClipboardPaste size={12} />
+                          <span>Paste Dev</span>
+                        </button>
+                      </div>
 
                       <StudioSlider
                         label="Mask Strength"

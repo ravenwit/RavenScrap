@@ -4039,3 +4039,283 @@ input:focus-visible,
   text-align: right;
 }
 
+/* =========================================================
+   LAYER GROUPS (PHOTOSHOP-STYLE COLLAPSIBLE FOLDERS)
+   ========================================================= */
+
+.layers-scroll-viewport.drop-eject-target {
+  background: rgba(245, 158, 11, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.25);
+}
+
+.layer-group-block {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.018);
+  margin: 2px 0;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.layer-group-block.selected {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.045);
+}
+
+.layer-group-block.drop-target {
+  border-color: var(--accent);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.layer-group-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.layer-group-header:hover {
+  background: var(--bg-elevated);
+}
+
+.layer-group-header.selected {
+  background: var(--accent-soft);
+}
+
+.layer-group-header.drop-target {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.group-chevron-btn {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.group-folder-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.group-folder-icon.selected {
+  color: var(--accent);
+}
+
+.layer-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.layer-group-name {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+
+.group-inline-name {
+  width: 100%;
+  min-width: 0;
+  height: 21px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+}
+
+.group-count-pill {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+
+.layer-group-header:hover .layer-actions,
+.layer-group-header.selected .layer-actions {
+  opacity: 1;
+}
+
+.layer-group-children {
+  margin-left: 11px;
+  padding: 2px 3px 4px 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.11);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.layer-item.in-group {
+  padding: 5px 6px;
+}
+
+.layer-item.inherited-hidden {
+  opacity: 0.62;
+}
+
+.icon-toggle.inherited-state {
+  opacity: 0.6;
+}
+
+/* =========================================================
+   GROUP INSPECTOR & DEVELOP COPY / PASTE CONTROLS
+   ========================================================= */
+
+.inspector-multi-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.develop-target-select {
+  width: 100%;
+  max-width: 175px;
+  padding: 2px 6px 2px 4px;
+  margin: -2px 0 2px -4px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  outline: none;
+}
+
+.develop-target-select:hover,
+.develop-target-select:focus {
+  border-color: var(--border-strong);
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.develop-target-select option {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+
+.develop-copy-paste-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.develop-copy-paste-bar .btn {
+  flex: 1;
+  justify-content: center;
+}
+
+.btn-paste-ready {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.btn-paste-ready:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.icon-toggle.paste-ready-icon {
+  color: #fbbf24;
+}
+
+.develop-paste-popover {
+  margin-top: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.develop-paste-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.develop-paste-source {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.develop-paste-source strong {
+  color: var(--text-primary);
+}
+
+.develop-paste-presets {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 7px;
+}
+
+.develop-paste-checklist {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+}
+
+.develop-module-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-primary);
+  cursor: pointer;
+  padding: 2px 3px;
+  border-radius: 4px;
+}
+
+.develop-module-check:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.develop-module-check input[type='checkbox'] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.hud-group-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  height: 24px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  font-size: 11px;
+  font-weight: 700;
+  max-width: 150px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+

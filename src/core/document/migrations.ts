@@ -10,6 +10,7 @@ import {
   type TimelineTrack,
   type VideoClip,
 } from '@core/document/types';
+import { normalizeLayerGroups } from '@core/document/groups';
 import { normalizeTimelineFps, toEvenDimension } from '@core/timeline/timebase';
 
 function normalizePhotoFitMode(mode: unknown): PhotoToVideoFitMode {
@@ -341,12 +342,12 @@ export function hydrateProjectDocument(doc: ProjectDocument): ProjectDocument {
     };
   });
 
-  const hydratedBase: ProjectDocument = {
+  const hydratedBase: ProjectDocument = normalizeLayerGroups({
     ...doc,
     schemaVersion: 2,
     assets: normalizedAssets,
     layers: normalizedLayers,
-  };
+  });
 
   return syncTimelineWithLayers(hydratedBase);
 }
