@@ -8,7 +8,10 @@ import {
   type MediaAssetMeta,
   type ProjectDocument,
 } from '@core/document/types';
-import { hydrateProjectDocument } from '@core/document/migrations';
+import {
+  hydrateProjectDocument,
+  syncTimelineWithLayers,
+} from '@core/document/migrations';
 import {
   applyCommandWithHistory,
   createHistoryState,
@@ -61,14 +64,20 @@ import {
   videoTransformToPhotoTransform,
 } from '@core/timeline/evaluator';
 import {
+  DEFAULT_STILL_CLIP_TICKS,
+  addTrack,
   computeSnapTick,
+  deleteTimelineClips,
   moveVideoClip,
+  placeLayerOnTimeline,
   razorSplitAtTick,
   reconcileClipsAfterLayerSplit,
+  removeTrack,
   rippleDeleteClip,
   slipVideoClip,
   trimVideoClip,
   unlinkClipPair,
+  updateTrack,
 } from '@core/timeline/trackOps';
 
 function buildFixtureDoc(): ProjectDocument {
@@ -831,6 +840,131 @@ describe('Phase 2: Pure Timeline, Keyframes & Track Core', () => {
         keyframes: {},
       };
       expect(evaluateAudioClipGainAtTick(curvedClip, 600)).toBeCloseTo(Math.SQRT1_2, 4);
+    });
+
+    it('decouples removeTrack from doc.layers, protects locked tracks, cleans dangling links, renumbers tracks, and persists unplaced state', () => {
+      const doc = buildFixtureDoc();
+      // Add a 3rd video track (V3) so we can verify sequential renumbering after deleting V2
+      const { doc: withV3 } = addTrack(doc, 'video');
+      const v2 = withV3.timeline!.tracks.find((t) => t.name === 'V2')!;
+      expect(v2).toBeDefined();
+
+      // Locking V2 must block removeTrack completely
+      const lockedDoc = updateTrack(withV3, v2.id, { locked: true });
+      const blocked = removeTrack(lockedDoc, v2.id);
+      expect(blocked.timeline!.tracks).toHaveLength(withV3.timeline!.tracks.length);
+
+      // Deleting unlocked V2 (which holds layer_video linked to aclip_linked_1) preserves doc.layers!
+      const afterRemove = removeTrack(withV3, v2.id);
+      expect(afterRemove.layers).toHaveLength(2);
+      expect(afterRemove.layers.some((l) => l.id === 'layer_video')).toBe(true);
+      expect(afterRemove.timeline!.videoClips.some((c) => c.layerId === 'layer_video')).toBe(false);
+      expect(afterRemove.timeline!.unplacedLayerIds).toContain('layer_video');
+
+      // Dangling linkedVideoClipId on A1 audio clip must be cleaned up
+      const survivingAudio = afterRemove.timeline!.audioClips.find((a) => a.id === 'aclip_linked_1')!;
+      expect(survivingAudio).toBeDefined();
+      expect(survivingAudio.linkedVideoClipId).toBeUndefined();
+
+      // Remaining video tracks renumber cleanly to V1, V2 (no duplicate V3 on next addTrack)
+      const videoTrackNames = afterRemove.timeline!.tracks
+        .filter((t) => t.kind === 'video')
+        .map((t) => t.name);
+      expect(videoTrackNames).toEqual(['V1', 'V2']);
+      const { doc: afterReAdd, track: addedTrack } = addTrack(afterRemove, 'video');
+      expect(addedTrack.name).toBe('V3');
+      expect(
+        afterReAdd.timeline!.tracks.filter((t) => t.kind === 'video').map((t) => t.name)
+      ).toEqual(['V1', 'V2', 'V3']);
+
+      // Re-syncing or re-hydrating saved v2 project must NOT resurrect unplaced layer_video
+      const resynced = syncTimelineWithLayers(afterRemove);
+      expect(resynced.timeline!.videoClips.some((c) => c.layerId === 'layer_video')).toBe(false);
+      expect(resynced.timeline!.unplacedLayerIds).toEqual(['layer_video']);
+
+      const rehydrated = hydrateProjectDocument(afterRemove);
+      expect(rehydrated.timeline!.videoClips.some((c) => c.layerId === 'layer_video')).toBe(false);
+      expect(rehydrated.timeline!.unplacedLayerIds).toEqual(['layer_video']);
+
+      // Placing layer_video back onto a target track at t=1200 with linked audio clears unplacedLayerIds
+      const placed = placeLayerOnTimeline(afterRemove, 'layer_video', {
+        inTick: 1200,
+        trackId: afterRemove.timeline!.tracks.find((t) => t.name === 'V2')!.id,
+        includeLinkedAudio: true,
+      });
+      expect(placed.videoClip).not.toBeNull();
+      expect(placed.audioClip).not.toBeNull();
+      expect(placed.videoClip!.inTick).toBe(1200);
+      expect(placed.videoClip!.outTick).toBe(1200 + 10 * TICKS_PER_SECOND);
+      expect(placed.videoClip!.linkedAudioClipId).toBe(placed.audioClip!.id);
+      expect(placed.doc.timeline!.durationTicks).toBe(1200 + 10 * TICKS_PER_SECOND);
+      expect(placed.doc.timeline!.unplacedLayerIds).toBeUndefined();
+
+      // Placing the same still layer a second time at t=600 produces a unique clip ID & 5s Premiere still duration
+      const placedStill = placeLayerOnTimeline(placed.doc, 'layer_photo', { inTick: 600 });
+      expect(placedStill.videoClip).not.toBeNull();
+      expect(placedStill.videoClip!.inTick).toBe(600);
+      expect(placedStill.videoClip!.outTick).toBe(600 + DEFAULT_STILL_CLIP_TICKS);
+      expect(
+        placedStill.doc.timeline!.videoClips.filter((c) => c.layerId === 'layer_photo')
+      ).toHaveLength(2);
+    });
+
+    it('preserves doc.layers on Lift Delete (deleteTimelineClips), Ripple Delete, and ripping an off-timeline layer', () => {
+      const doc = buildFixtureDoc();
+      const vClip = doc.timeline!.videoClips.find((c) => c.layerId === 'layer_video')!;
+
+      // Split into two sequential clips on V2, then Lift Delete the left clip -> leaves a gap & preserves layers
+      const split = createRazorSplitCommand(doc, 1800, [vClip.id]);
+      const splitDoc = split.command.execute(doc);
+      const rightId = split.createdClipIds[0];
+
+      const lifted = deleteTimelineClips(splitDoc, [vClip.id], true);
+      expect(lifted.layers).toHaveLength(3); // layer_photo, layer_video, rightLayer all preserved!
+      expect(lifted.timeline!.unplacedLayerIds).toContain('layer_video');
+      const rightAfterLift = lifted.timeline!.videoClips.find((c) => c.id === rightId)!;
+      expect(rightAfterLift.inTick).toBe(1800); // Gap preserved (no ripple!)
+
+      // Ripple delete also preserves doc.layers while closing the gap
+      const rippled = rippleDeleteClip(splitDoc, vClip.id, true);
+      expect(rippled.layers).toHaveLength(3);
+      expect(rippled.timeline!.unplacedLayerIds).toContain('layer_video');
+      expect(rippled.timeline!.videoClips.find((c) => c.id === rightId)!.inTick).toBe(0);
+
+      // Ripping an off-timeline layer transfers its unplaced status to torn fragments
+      const targetLayer = lifted.layers.find((l) => l.id === 'layer_video')!;
+      const cPos = sourceToCanvas(
+        [targetLayer.transform.anchorX, targetLayer.transform.anchorY],
+        targetLayer.transform
+      );
+      const ripRes = performRipSplit({
+        layer: targetLayer,
+        canvasTearLines: [
+          [
+            [cPos[0], cPos[1] - 900],
+            [cPos[0], cPos[1] + 900],
+          ],
+        ],
+        nudgeDistanceCanvas: 0,
+      });
+      expect(ripRes.didSplit).toBe(true);
+      const docWithFragments: ProjectDocument = {
+        ...lifted,
+        layers: lifted.layers.flatMap((l) =>
+          l.id === targetLayer.id ? ripRes.fragments : [l]
+        ),
+      };
+      const reconciled = reconcileClipsAfterLayerSplit(
+        docWithFragments,
+        targetLayer,
+        ripRes.fragments
+      );
+      const synced = syncTimelineWithLayers(reconciled);
+      for (const frag of ripRes.fragments) {
+        expect(synced.timeline!.videoClips.some((c) => c.layerId === frag.id)).toBe(false);
+        expect(synced.timeline!.unplacedLayerIds).toContain(frag.id);
+      }
+      expect(synced.timeline!.unplacedLayerIds).not.toContain(targetLayer.id);
     });
   });
 });

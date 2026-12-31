@@ -13,7 +13,10 @@ import {
   type VideoAnimatableChannel,
   type VideoClip,
 } from '@core/document/types';
-import { createDefaultTimelineDocument } from '@core/document/migrations';
+import {
+  createDefaultTimelineDocument,
+  normalizeUnplacedLayerIds,
+} from '@core/document/migrations';
 import {
   evaluateChannel,
   splitKeyframesAtTick,
@@ -30,6 +33,9 @@ import {
 
 const MIN_CLIP_FRAMES = 1;
 
+/** Premiere Pro factory default duration (5 seconds) for placing still images onto the timeline. */
+export const DEFAULT_STILL_CLIP_TICKS = 5 * TICKS_PER_SECOND;
+
 function uid(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -40,6 +46,55 @@ function getTimeline(doc: ProjectDocument): TimelineDocument {
 
 function minClipDurationTicks(tl: TimelineDocument): number {
   return Math.max(10, ticksPerFrame(tl.fps) * MIN_CLIP_FRAMES);
+}
+
+function computeNextUnplacedLayerIds(
+  doc: ProjectDocument,
+  tl: TimelineDocument,
+  nextVideoClips: readonly VideoClip[],
+  newlyUnplacedCandidates: Iterable<string>
+): string[] | undefined {
+  const layerIds = new Set(doc.layers.map((l) => l.id));
+  const placedLayerIds = new Set(nextVideoClips.map((c) => c.layerId));
+  const combined: string[] = [...(tl.unplacedLayerIds ?? []), ...newlyUnplacedCandidates];
+  const normalized = normalizeUnplacedLayerIds(layerIds, placedLayerIds, combined);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function renumberDefaultTrackNames(tracks: readonly TimelineTrack[]): TimelineTrack[] {
+  let vIdx = 0;
+  let aIdx = 0;
+  return tracks.map((t) => {
+    if (t.kind === 'video') {
+      vIdx += 1;
+      return /^V\d+$/.test(t.name) ? { ...t, name: `V${vIdx}` } : t;
+    }
+    aIdx += 1;
+    return /^A\d+$/.test(t.name) ? { ...t, name: `A${aIdx}` } : t;
+  });
+}
+
+/**
+ * Computes the default timeline duration for placing a `FragmentLayer` onto a track:
+ * - Video layers use their natural media duration.
+ * - Image layers placed at tick 0 on a short (<= 10s) sequence span the full sequence;
+ *   otherwise they use Premiere's 5-second still default (`DEFAULT_STILL_CLIP_TICKS`).
+ */
+export function computeDefaultLayerClipDurationTicks(
+  doc: ProjectDocument,
+  tl: TimelineDocument,
+  layer: FragmentLayer,
+  inTick: number
+): number {
+  const minDur = minClipDurationTicks(tl);
+  const asset = doc.assets[layer.assetId];
+  if (layer.mediaKind === 'video' && asset?.durationTicks && asset.durationTicks > 0) {
+    return Math.max(minDur, Math.round(asset.durationTicks));
+  }
+  if (inTick === 0 && tl.durationTicks <= 10 * TICKS_PER_SECOND) {
+    return Math.max(minDur, Math.round(tl.durationTicks));
+  }
+  return Math.max(minDur, DEFAULT_STILL_CLIP_TICKS);
 }
 
 function shiftKeyframeList(
@@ -824,8 +879,88 @@ export function razorSplitAtTick(
 }
 
 /**
+ * Lift / Clear Delete: removes the targeted clip(s) (and linked partner if requested) from the
+ * timeline while leaving a gap (no ripple). Underlying `FragmentLayer`s in `doc.layers` are
+ * preserved safely in Photo Studio / Craft Layers (Premiere Project Bin vs. Timeline model).
+ */
+export function deleteTimelineClips(
+  doc: ProjectDocument,
+  clipIds: readonly string[],
+  includeLinked = true
+): ProjectDocument {
+  if (clipIds.length === 0) return doc;
+  const tl = getTimeline(doc);
+  const targetSet = new Set(clipIds);
+  const removedVideoIds = new Set<string>();
+  const removedAudioIds = new Set<string>();
+
+  const scheduleVideoRemove = (vc: VideoClip) => {
+    const tr = tl.tracks.find((t) => t.id === vc.trackId);
+    if (tr?.locked) return;
+    removedVideoIds.add(vc.id);
+  };
+
+  const scheduleAudioRemove = (ac: AudioClip) => {
+    const tr = tl.tracks.find((t) => t.id === ac.trackId);
+    if (tr?.locked) return;
+    removedAudioIds.add(ac.id);
+  };
+
+  for (const vc of tl.videoClips) {
+    if (!targetSet.has(vc.id)) continue;
+    scheduleVideoRemove(vc);
+    if (includeLinked && vc.linkedAudioClipId) {
+      const partner = tl.audioClips.find((a) => a.id === vc.linkedAudioClipId);
+      if (partner) scheduleAudioRemove(partner);
+    }
+  }
+  for (const ac of tl.audioClips) {
+    if (!targetSet.has(ac.id)) continue;
+    scheduleAudioRemove(ac);
+    if (includeLinked && ac.linkedVideoClipId) {
+      const partner = tl.videoClips.find((v) => v.id === ac.linkedVideoClipId);
+      if (partner) scheduleVideoRemove(partner);
+    }
+  }
+
+  if (removedVideoIds.size === 0 && removedAudioIds.size === 0) return doc;
+
+  const nextVideoClips = tl.videoClips
+    .filter((c) => !removedVideoIds.has(c.id))
+    .map((c) =>
+      removedAudioIds.has(c.linkedAudioClipId ?? '')
+        ? { ...c, linkedAudioClipId: undefined }
+        : c
+    );
+
+  const nextAudioClips = tl.audioClips
+    .filter((a) => !removedAudioIds.has(a.id))
+    .map((a) =>
+      removedVideoIds.has(a.linkedVideoClipId ?? '')
+        ? { ...a, linkedVideoClipId: undefined }
+        : a
+    );
+
+  const removedLayerIds = tl.videoClips
+    .filter((c) => removedVideoIds.has(c.id))
+    .map((c) => c.layerId);
+  const nextUnplaced = computeNextUnplacedLayerIds(doc, tl, nextVideoClips, removedLayerIds);
+
+  return {
+    ...doc,
+    timeline: {
+      ...tl,
+      videoClips: nextVideoClips,
+      audioClips: nextAudioClips,
+      unplacedLayerIds: nextUnplaced,
+    },
+  };
+}
+
+/**
  * Ripple Delete: deletes the targeted clip (and linked partner if requested) and pulls all
  * subsequent clips on the same track(s) earlier by the deleted duration, shifting keyframes cleanly.
+ * Underlying `FragmentLayer`s in `doc.layers` are preserved safely in Photo Studio / Craft Layers.
  */
 export function rippleDeleteClip(
   doc: ProjectDocument,
@@ -907,22 +1042,18 @@ export function rippleDeleteClip(
       );
     });
 
-  // Remove layers that were ONLY referenced by deleted video clips
-  const remainingLayerIds = new Set(nextVideoClips.map((c) => c.layerId));
-  const deletedLayerCandidates = new Set(
-    tl.videoClips.filter((c) => removedVideoIds.has(c.id)).map((c) => c.layerId)
-  );
-  const nextLayers = doc.layers.filter(
-    (l) => !deletedLayerCandidates.has(l.id) || remainingLayerIds.has(l.id)
-  );
+  const removedLayerIds = tl.videoClips
+    .filter((c) => removedVideoIds.has(c.id))
+    .map((c) => c.layerId);
+  const nextUnplaced = computeNextUnplacedLayerIds(doc, tl, nextVideoClips, removedLayerIds);
 
   return {
     ...doc,
-    layers: nextLayers,
     timeline: {
       ...tl,
       videoClips: nextVideoClips,
       audioClips: nextAudioClips,
+      unplacedLayerIds: nextUnplaced,
     },
   };
 }
@@ -1073,7 +1204,24 @@ export function reconcileClipsAfterLayerSplit(
   if (!doc.timeline || replacementLayers.length === 0) return doc;
   const tl = doc.timeline;
   const parentClips = tl.videoClips.filter((c) => c.layerId === parentLayer.id);
-  if (parentClips.length === 0) return doc;
+  if (parentClips.length === 0) {
+    if (tl.unplacedLayerIds?.includes(parentLayer.id)) {
+      const nextUnplaced = computeNextUnplacedLayerIds(
+        doc,
+        tl,
+        tl.videoClips,
+        replacementLayers.map((r) => r.id)
+      );
+      return {
+        ...doc,
+        timeline: {
+          ...tl,
+          unplacedLayerIds: nextUnplaced,
+        },
+      };
+    }
+    return doc;
+  }
 
   const tracks = tl.tracks.slice();
   const nextVideoClips: VideoClip[] = [];
@@ -1292,29 +1440,48 @@ export function removeTrack(
   const tl = getTimeline(doc);
   const target = tl.tracks.find((t) => t.id === trackId);
   if (!target) return doc;
+  if (target.locked) return doc;
   const sameKindCount = tl.tracks.filter((t) => t.kind === target.kind).length;
   if (sameKindCount <= 1) return doc; // Always preserve at least V1 and A1
 
-  const nextTracks = tl.tracks.filter((t) => t.id !== trackId);
-  const nextVideoClips = tl.videoClips.filter((c) => c.trackId !== trackId);
-  const nextAudioClips = tl.audioClips.filter((a) => a.trackId !== trackId);
+  const nextTracks = renumberDefaultTrackNames(tl.tracks.filter((t) => t.id !== trackId));
+  const removedVideoIds = new Set(
+    tl.videoClips.filter((c) => c.trackId === trackId).map((c) => c.id)
+  );
+  const removedAudioIds = new Set(
+    tl.audioClips.filter((a) => a.trackId === trackId).map((a) => a.id)
+  );
 
-  const activeLayerIds = new Set(nextVideoClips.map((c) => c.layerId));
-  const removedLayerIds = new Set(
-    tl.videoClips.filter((c) => c.trackId === trackId).map((c) => c.layerId)
-  );
-  const nextLayers = doc.layers.filter(
-    (l) => !removedLayerIds.has(l.id) || activeLayerIds.has(l.id)
-  );
+  const nextVideoClips = tl.videoClips
+    .filter((c) => c.trackId !== trackId)
+    .map((c) =>
+      removedAudioIds.has(c.linkedAudioClipId ?? '')
+        ? { ...c, linkedAudioClipId: undefined }
+        : c
+    );
+  const nextAudioClips = tl.audioClips
+    .filter((a) => a.trackId !== trackId)
+    .map((a) =>
+      removedVideoIds.has(a.linkedVideoClipId ?? '')
+        ? { ...a, linkedVideoClipId: undefined }
+        : a
+    );
+
+  // Premiere Project Bin vs. Timeline separation: preserve `doc.layers` intact and
+  // mark any newly clip-less layers as unplaced so `syncTimelineWithLayers` won't re-add them.
+  const removedLayerIds = tl.videoClips
+    .filter((c) => c.trackId === trackId)
+    .map((c) => c.layerId);
+  const nextUnplaced = computeNextUnplacedLayerIds(doc, tl, nextVideoClips, removedLayerIds);
 
   return {
     ...doc,
-    layers: nextLayers,
     timeline: {
       ...tl,
       tracks: nextTracks,
       videoClips: nextVideoClips,
       audioClips: nextAudioClips,
+      unplacedLayerIds: nextUnplaced,
     },
   };
 }
@@ -1331,5 +1498,144 @@ export function updateTrack(
       ...tl,
       tracks: tl.tracks.map((t) => (t.id === trackId ? { ...t, ...patch } : t)),
     },
+  };
+}
+
+export interface PlaceLayerOnTimelineOptions {
+  /** Target timeline in-point tick (defaults to 0). */
+  inTick?: number;
+  /** Optional preferred video track ID (e.g., from drag-and-drop onto a specific track). */
+  trackId?: string;
+  /** Optional explicit duration override in ticks. */
+  durationTicks?: number;
+  /** When true and the layer is a video whose asset has audio, also creates a linked AudioClip. */
+  includeLinkedAudio?: boolean;
+}
+
+/**
+ * Places any Craft Layer (`FragmentLayer` in `doc.layers`) onto the video timeline, clearing its
+ * `unplacedLayerIds` entry if present. Supports placing the same layer multiple times (each clip
+ * receives a unique ID), targeting a specific unlocked video track or auto-allocating a free track,
+ * and optionally creating a linked `AudioClip` for video layers with audio.
+ */
+export function placeLayerOnTimeline(
+  doc: ProjectDocument,
+  layerId: string,
+  options: PlaceLayerOnTimelineOptions = {}
+): { doc: ProjectDocument; videoClip: VideoClip | null; audioClip: AudioClip | null } {
+  const layer = doc.layers.find((l) => l.id === layerId);
+  if (!layer) return { doc, videoClip: null, audioClip: null };
+
+  const tl = getTimeline(doc);
+  const minDur = minClipDurationTicks(tl);
+  const inTick = Math.max(0, Math.round(options.inTick ?? 0));
+  const dur =
+    options.durationTicks !== undefined
+      ? Math.max(minDur, Math.round(options.durationTicks))
+      : computeDefaultLayerClipDurationTicks(doc, tl, layer, inTick);
+  const outTick = inTick + dur;
+
+  const nextTracks = tl.tracks.slice();
+
+  const overlapsOnTrack = (
+    clips: ReadonlyArray<{ trackId: string; inTick: number; outTick: number }>,
+    trackId: string
+  ) => clips.some((c) => c.trackId === trackId && c.inTick < outTick && c.outTick > inTick);
+
+  const allocateTrack = (kind: 'video' | 'audio'): TimelineTrack => {
+    const existingOfKind = nextTracks.filter((t) => t.kind === kind);
+    const num = existingOfKind.length + 1;
+    const newTrack: TimelineTrack = {
+      id: uid(kind === 'video' ? `track_v${num}` : `track_a${num}`),
+      kind,
+      name: `${kind === 'video' ? 'V' : 'A'}${num}`,
+      muted: false,
+      solo: false,
+      locked: false,
+      visible: true,
+    };
+    if (kind === 'video') {
+      const firstAudioIdx = nextTracks.findIndex((t) => t.kind === 'audio');
+      if (firstAudioIdx >= 0) nextTracks.splice(firstAudioIdx, 0, newTrack);
+      else nextTracks.push(newTrack);
+    } else {
+      nextTracks.push(newTrack);
+    }
+    return newTrack;
+  };
+
+  let targetVideoTrack: TimelineTrack | undefined;
+  if (options.trackId) {
+    targetVideoTrack = nextTracks.find(
+      (t) => t.id === options.trackId && t.kind === 'video' && !t.locked
+    );
+  }
+  if (!targetVideoTrack) {
+    const videoTracks = nextTracks.filter((t) => t.kind === 'video');
+    targetVideoTrack =
+      videoTracks.find(
+        (t) => !t.locked && t.visible && !overlapsOnTrack(tl.videoClips, t.id)
+      ) ??
+      videoTracks.find((t) => !t.locked && !overlapsOnTrack(tl.videoClips, t.id)) ??
+      allocateTrack('video');
+  }
+
+  const videoClipId = uid('vclip');
+  const asset = doc.assets[layer.assetId];
+  let createdAudioClip: AudioClip | null = null;
+  const nextAudioClips = tl.audioClips.slice();
+
+  if (options.includeLinkedAudio && layer.mediaKind === 'video' && asset?.hasAudio) {
+    const audioTracks = nextTracks.filter((t) => t.kind === 'audio');
+    const targetAudioTrack =
+      audioTracks.find((t) => !t.locked && !overlapsOnTrack(nextAudioClips, t.id)) ??
+      allocateTrack('audio');
+    createdAudioClip = {
+      id: uid('aclip'),
+      trackId: targetAudioTrack.id,
+      assetId: asset.id,
+      name: `${layer.name} (Audio)`,
+      inTick,
+      outTick,
+      sourceInTick: 0,
+      speed: 1,
+      linkedVideoClipId: videoClipId,
+      gain: 1,
+      fadeInTicks: 0,
+      fadeOutTicks: 0,
+      keyframes: {},
+    };
+    nextAudioClips.push(createdAudioClip);
+  }
+
+  const createdVideoClip: VideoClip = {
+    id: videoClipId,
+    trackId: targetVideoTrack.id,
+    layerId: layer.id,
+    inTick,
+    outTick,
+    sourceInTick: 0,
+    speed: 1,
+    linkedAudioClipId: createdAudioClip?.id,
+    syncTransformWithPhoto: true,
+    keyframes: {},
+  };
+
+  const nextVideoClips = [...tl.videoClips, createdVideoClip];
+  const nextUnplaced = computeNextUnplacedLayerIds(doc, tl, nextVideoClips, []);
+
+  return {
+    doc: {
+      ...doc,
+      timeline: recomputeDuration({
+        ...tl,
+        tracks: nextTracks,
+        videoClips: nextVideoClips,
+        audioClips: nextAudioClips,
+        unplacedLayerIds: nextUnplaced,
+      }),
+    },
+    videoClip: createdVideoClip,
+    audioClip: createdAudioClip,
   };
 }

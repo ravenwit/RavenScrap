@@ -38,8 +38,10 @@ import {
 } from '@core/timeline/timebase';
 import {
   addTrack,
+  deleteTimelineClips,
   moveAudioClip,
   moveVideoClip,
+  placeLayerOnTimeline,
   razorSplitAtTick,
   relinkClipPair,
   removeTrack,
@@ -50,6 +52,7 @@ import {
   trimVideoClip,
   unlinkClipPair,
   updateTrack,
+  type PlaceLayerOnTimelineOptions,
 } from '@core/timeline/trackOps';
 import { createDocumentPatchCommand } from './commands';
 import type { DocumentCommand } from './history';
@@ -161,9 +164,10 @@ export function createRemoveTrackCommand(
   doc: ProjectDocument,
   trackId: string
 ): DocumentCommand {
+  const trackName = doc.timeline?.tracks.find((t) => t.id === trackId)?.name;
   const afterDoc = removeTrack(doc, trackId);
   return createDocumentPatchCommand({
-    label: 'Remove Track',
+    label: trackName ? `Remove Track ${trackName}` : 'Remove Track',
     beforeDoc: doc,
     afterDoc,
   });
@@ -259,6 +263,19 @@ export function createRazorSplitCommand(
   };
 }
 
+export function createDeleteClipsCommand(
+  doc: ProjectDocument,
+  clipIds: readonly string[],
+  includeLinked = true
+): DocumentCommand {
+  const afterDoc = deleteTimelineClips(doc, clipIds, includeLinked);
+  return createDocumentPatchCommand({
+    label: clipIds.length === 1 ? 'Remove Clip from Timeline' : `Remove ${clipIds.length} Clips from Timeline`,
+    beforeDoc: doc,
+    afterDoc,
+  });
+}
+
 export function createRippleDeleteClipCommand(
   doc: ProjectDocument,
   clipId: string
@@ -269,6 +286,23 @@ export function createRippleDeleteClipCommand(
     beforeDoc: doc,
     afterDoc,
   });
+}
+
+export function createPlaceLayerOnTimelineCommand(
+  doc: ProjectDocument,
+  layerId: string,
+  options: PlaceLayerOnTimelineOptions = {}
+): { command: DocumentCommand; clipId: string | null } {
+  const layerName = doc.layers.find((l) => l.id === layerId)?.name;
+  const res = placeLayerOnTimeline(doc, layerId, options);
+  return {
+    command: createDocumentPatchCommand({
+      label: layerName ? `Add "${layerName}" to Timeline` : 'Add Layer to Timeline',
+      beforeDoc: doc,
+      afterDoc: res.doc,
+    }),
+    clipId: res.videoClip?.id ?? null,
+  };
 }
 
 export function createUnlinkClipCommand(

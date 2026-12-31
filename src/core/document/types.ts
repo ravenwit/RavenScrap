@@ -388,6 +388,11 @@ export interface TimelineDocument {
   videoClips: VideoClip[];
   audioClips: AudioClip[];
   markers: TimelineMarker[];
+  /**
+   * Layer IDs preserved in `doc.layers` (Photo Studio / Craft Layers) that were explicitly
+   * removed from the video timeline (Premiere Project Bin vs. Timeline separation).
+   */
+  unplacedLayerIds?: string[];
 }
 
 export interface BackgroundConfig {

@@ -23,13 +23,17 @@ import {
   formatTimecode,
   ticksPerFrame,
 } from '@core/timeline/timebase';
-import { computeSnapTick } from '@core/timeline/trackOps';
+import {
+  computeDefaultLayerClipDurationTicks,
+  computeSnapTick,
+} from '@core/timeline/trackOps';
 import {
   MAX_TIMELINE_ZOOM,
   MIN_TIMELINE_ZOOM,
   useEditorStore,
 } from '@ui/store/useEditorStore';
 
+export const LAYER_DRAG_MIME = 'application/x-ravenscrap-layer-id';
 export const RULER_HEIGHT = 28;
 export const VIDEO_TRACK_HEIGHT = 46;
 export const AUDIO_TRACK_HEIGHT = 44;
@@ -393,6 +397,14 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     gain: number;
     tick: number;
   } | null>(null);
+  const [layerDropPreview, setLayerDropPreview] = useState<{
+    trackId: string | null;
+    rowY: number;
+    rowHeight: number;
+    inTick: number;
+    durationTicks: number;
+    label: string;
+  } | null>(null);
 
   const doc = useEditorStore((s) => s.document);
   const assets = useEditorStore((s) => s.assets);
@@ -405,6 +417,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
   const selectedKeyframe = useEditorStore((s) => s.selectedKeyframe);
   const expandedTrackIds = useEditorStore((s) => s.expandedTrackIds);
+  const draggingLayerId = useEditorStore((s) => s.draggingLayerId);
 
   const setPlayheadTick = useEditorStore((s) => s.setPlayheadTick);
   const setTimelineScroll = useEditorStore((s) => s.setTimelineScroll);
@@ -412,6 +425,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const setTimelineViewportWidth = useEditorStore((s) => s.setTimelineViewportWidth);
   const selectClips = useEditorStore((s) => s.selectClips);
   const setSelectedKeyframe = useEditorStore((s) => s.setSelectedKeyframe);
+  const setDraggingLayerId = useEditorStore((s) => s.setDraggingLayerId);
   const moveTimelineClip = useEditorStore((s) => s.moveTimelineClip);
   const trimTimelineClip = useEditorStore((s) => s.trimTimelineClip);
   const slipTimelineClip = useEditorStore((s) => s.slipTimelineClip);
@@ -420,6 +434,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const setAudioVolumeKeyframe = useEditorStore((s) => s.setAudioVolumeKeyframe);
   const editKeyframe = useEditorStore((s) => s.editKeyframe);
   const removeTimelineMarker = useEditorStore((s) => s.removeTimelineMarker);
+  const placeLayerOnTimeline = useEditorStore((s) => s.placeLayerOnTimeline);
 
   const tl = doc.timeline;
   const safeZoom = Math.max(MIN_TIMELINE_ZOOM, zoomPxPerSec);
@@ -1140,6 +1155,48 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       ctx.fill();
     }
 
+    // 3b. Craft Layer Drag-and-Drop Ghost Preview
+    if (layerDropPreview) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, RULER_HEIGHT, w, Math.max(0, h - RULER_HEIGHT));
+      ctx.clip();
+
+      const rowScreenY = RULER_HEIGHT + layerDropPreview.rowY - scrollTop;
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+      ctx.fillRect(0, rowScreenY, w, layerDropPreview.rowHeight);
+
+      const gx0 = tickToX(layerDropPreview.inTick);
+      const gx1 = tickToX(layerDropPreview.inTick + layerDropPreview.durationTicks);
+      const gw = Math.max(10, gx1 - gx0);
+      const gy = rowScreenY + 4;
+      const gh = Math.max(14, layerDropPreview.rowHeight - 8);
+
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.24)';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.roundRect(gx0, gy, gw, gh, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (gw > 36) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(gx0 + 6, gy, gw - 12, gh);
+        ctx.clip();
+        ctx.fillStyle = '#e0f2fe';
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const tc = formatTimecode(layerDropPreview.inTick, tl.fps);
+        ctx.fillText(`+ ${layerDropPreview.label} · ${tc}`, gx0 + 7, gy + gh * 0.5 + 4);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
     // 4. Magnetic Snap Guide Line
     if (snapGuideTick !== null) {
       const sx = Math.round(tickToX(snapGuideTick)) + 0.5;
@@ -1211,6 +1268,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     layout,
     snapGuideTick,
     rubberbandHud,
+    layerDropPreview,
     tickToX,
     xToTick,
   ]);
@@ -2048,9 +2106,121 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     setTimelineScroll(Math.max(0, Math.min(Math.max(0, worldSec - viewSec), targetSec)));
   };
 
+  useEffect(() => {
+    if (!draggingLayerId) {
+      setLayerDropPreview(null);
+    }
+  }, [draggingLayerId]);
+
+  const isLayerTransfer = (e: React.DragEvent<HTMLElement>): boolean =>
+    Array.from(e.dataTransfer.types ?? []).includes(LAYER_DRAG_MIME) ||
+    Boolean(draggingLayerId);
+
+  const resolveLayerDropTarget = (
+    clientX: number,
+    clientY: number,
+    layerId: string | null
+  ) => {
+    const canvasEl = canvasRef.current;
+    if (!canvasEl || !tl) return null;
+    const rect = canvasEl.getBoundingClientRect();
+    const x = Math.max(0, clientX - rect.left);
+    const y = clientY - rect.top;
+    const rawTick = xToTick(x);
+    let inTick = rawTick;
+    let snappedTo: number | null = null;
+    if (snapEnabled) {
+      const thresholdTicks = Math.max(
+        20,
+        Math.round((10 / Math.max(MIN_TIMELINE_ZOOM, safeZoom)) * TICKS_PER_SECOND)
+      );
+      const snap = computeSnapTick(doc, rawTick, { playheadTick, thresholdTicks });
+      inTick = snap.tick;
+      snappedTo = snap.snappedTo;
+    }
+
+    const contentY = y - RULER_HEIGHT + scrollTop;
+    const directVideoRow = layout.rows.find(
+      (r): r is Extract<TimelineRowItem, { kind: 'track' }> =>
+        r.kind === 'track' &&
+        r.track.kind === 'video' &&
+        !r.track.locked &&
+        contentY >= r.y &&
+        contentY < r.y + r.height
+    );
+    const fallbackVideoRow = layout.rows.find(
+      (r): r is Extract<TimelineRowItem, { kind: 'track' }> =>
+        r.kind === 'track' && r.track.kind === 'video' && !r.track.locked
+    );
+    const previewRow = directVideoRow ?? fallbackVideoRow;
+    const layer = layerId ? doc.layers.find((l) => l.id === layerId) : undefined;
+    const durationTicks = layer
+      ? computeDefaultLayerClipDurationTicks(doc, tl, layer, inTick)
+      : 5 * TICKS_PER_SECOND;
+
+    return {
+      trackId: directVideoRow ? directVideoRow.track.id : null,
+      rowY: previewRow ? previewRow.y : 0,
+      rowHeight: previewRow ? previewRow.height : videoTrackHeight,
+      inTick,
+      durationTicks,
+      label: layer?.name ?? 'Craft Layer',
+      snappedTo,
+    };
+  };
+
+  const handleStageDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isLayerTransfer(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    const target = resolveLayerDropTarget(e.clientX, e.clientY, draggingLayerId);
+    if (target) {
+      setLayerDropPreview({
+        trackId: target.trackId,
+        rowY: target.rowY,
+        rowHeight: target.rowHeight,
+        inTick: target.inTick,
+        durationTicks: target.durationTicks,
+        label: target.label,
+      });
+      setSnapGuideTick(target.snappedTo);
+    }
+  };
+
+  const handleStageDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isLayerTransfer(e)) return;
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setLayerDropPreview(null);
+    setSnapGuideTick(null);
+  };
+
+  const handleStageDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isLayerTransfer(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const layerId = e.dataTransfer.getData(LAYER_DRAG_MIME) || draggingLayerId;
+    const target = resolveLayerDropTarget(e.clientX, e.clientY, layerId);
+    setLayerDropPreview(null);
+    setSnapGuideTick(null);
+    setDraggingLayerId(null);
+    if (layerId && target) {
+      placeLayerOnTimeline(layerId, {
+        inTick: target.inTick,
+        trackId: target.trackId ?? undefined,
+      });
+    }
+  };
+
   return (
     <div className="timeline-canvas-viewport">
-      <div ref={canvasStageRef} className="timeline-canvas-stage">
+      <div
+        ref={canvasStageRef}
+        className="timeline-canvas-stage"
+        onDragOver={handleStageDragOver}
+        onDragLeave={handleStageDragLeave}
+        onDrop={handleStageDrop}
+      >
         <canvas
           ref={canvasRef}
           className="timeline-canvas-el"

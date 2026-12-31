@@ -2385,13 +2385,47 @@ select:focus,
   color: #fca5a5;
 }
 
-/* Animated badge in LayersPanel */
+/* Animated & Off-Timeline badges in LayersPanel */
 .layer-tag-pill.animated {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   background: rgba(56, 189, 248, 0.2);
   color: #7dd3fc;
+}
+
+.layer-tag-pill.off-timeline {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.layer-tag-pill.off-timeline:hover {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+.layer-item.unplaced {
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+.layer-item.unplaced.selected {
+  border-style: solid;
+  border-color: var(--accent);
+}
+
+.icon-toggle.add-to-timeline-btn {
+  color: #38bdf8;
+}
+
+.icon-toggle.add-to-timeline-btn:hover {
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
 }
 
 /* Missing External Media Relink Banner */
@@ -2734,6 +2768,12 @@ select:focus,
 .track-ctrl-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.track-ctrl-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  background: transparent;
 }
 
 .track-ctrl-btn.off,

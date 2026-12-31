@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Diamond,
   Link2,
+  Plus,
   RefreshCw,
   Rewind,
   Sparkles,
@@ -382,6 +383,7 @@ export const MotionInspector: React.FC = () => {
   const pushClipToPhoto = useEditorStore((s) => s.pushClipToPhoto);
   const applyMotionPreset = useEditorStore((s) => s.applyMotionPreset);
   const unlinkSelectedClip = useEditorStore((s) => s.unlinkSelectedClip);
+  const placeLayerOnTimeline = useEditorStore((s) => s.placeLayerOnTimeline);
 
   const setPlayheadTick = useEditorStore((s) => s.setPlayheadTick);
   const setSelectedKeyframe = useEditorStore((s) => s.setSelectedKeyframe);
@@ -1249,6 +1251,47 @@ export const MotionInspector: React.FC = () => {
   }
 
   if (!selectedVideoClip || !selectedLayer || !evaluated) {
+    const selectedUnplacedLayer =
+      selectedLayerIds.length > 0
+        ? doc.layers.find((l) => l.id === selectedLayerIds[selectedLayerIds.length - 1])
+        : undefined;
+
+    if (selectedUnplacedLayer) {
+      return (
+        <div className="figma-section">
+          <div className="figma-section-title-row">
+            <span>Effect Controls · Motion</span>
+            <span className="layer-tag-pill off-timeline" style={{ cursor: 'default' }}>
+              Off Timeline
+            </span>
+          </div>
+          <p
+            style={{
+              fontSize: 11.5,
+              color: 'var(--text-muted)',
+              margin: '0 0 10px 0',
+              lineHeight: 1.5,
+            }}
+          >
+            <strong style={{ color: 'var(--text-primary)' }}>
+              {selectedUnplacedLayer.name}
+            </strong>{' '}
+            is preserved safely in Photo Studio / Craft Layers but currently has no clip on
+            the timeline. Add it to animate motion, masks, speed, or transitions.
+          </p>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            style={{ width: '100%', justifyContent: 'center' }}
+            onClick={() => placeLayerOnTimeline(selectedUnplacedLayer.id)}
+          >
+            <Plus size={12} />
+            <span>Add to Timeline at Playhead</span>
+          </button>
+        </div>
+      );
+    }
+
     return (
       <div className="figma-section">
         <div className="figma-section-title-row">

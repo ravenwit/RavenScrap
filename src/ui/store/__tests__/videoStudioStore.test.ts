@@ -1524,6 +1524,88 @@ describe('Video Motion Studio Store End-to-End Integration', () => {
     }
   });
 
+  it('keeps Craft Layers safe when deleting tracks or clips (Premiere Project Bin vs Timeline) with placement & Undo/Redo', () => {
+    const store = useEditorStore.getState();
+    store.setWorkspaceMode('video');
+
+    const initialDoc = useEditorStore.getState().document;
+    const clipB = initialDoc.timeline!.videoClips.find((c) => c.layerId === 'layer_b')!;
+    const trackV2 = initialDoc.timeline!.tracks.find((t) => t.id === clipB.trackId)!;
+
+    // 1. Locking V2 blocks deletion
+    store.updateTimelineTrack(trackV2.id, { locked: true });
+    store.removeTimelineTrack(trackV2.id);
+    expect(
+      useEditorStore.getState().document.timeline!.tracks.some((t) => t.id === trackV2.id)
+    ).toBe(true);
+
+    // 2. Unlocking and deleting V2 removes the track & clip from timeline but keeps layer_b in doc.layers!
+    store.updateTimelineTrack(trackV2.id, { locked: false });
+    store.removeTimelineTrack(trackV2.id);
+    let state = useEditorStore.getState();
+    expect(state.document.timeline!.tracks.some((t) => t.id === trackV2.id)).toBe(false);
+    expect(state.document.timeline!.videoClips.some((c) => c.layerId === 'layer_b')).toBe(false);
+    expect(state.document.layers.some((l) => l.id === 'layer_b')).toBe(true);
+    expect(state.document.timeline!.unplacedLayerIds).toContain('layer_b');
+
+    // 3. Switching Photo <-> Video mode must NOT resurrect layer_b onto the timeline
+    store.setWorkspaceMode('photo');
+    store.setWorkspaceMode('video');
+    state = useEditorStore.getState();
+    expect(state.document.timeline!.videoClips.some((c) => c.layerId === 'layer_b')).toBe(false);
+    expect(state.document.layers.some((l) => l.id === 'layer_b')).toBe(true);
+
+    // 4. Selecting an off-timeline layer clears stale selectedClipIds
+    const clipA = state.document.timeline!.videoClips.find((c) => c.layerId === 'layer_a')!;
+    store.selectClips([clipA.id]);
+    expect(useEditorStore.getState().selectedClipIds).toEqual([clipA.id]);
+    store.selectLayers(['layer_b']);
+    expect(useEditorStore.getState().selectedLayerIds).toEqual(['layer_b']);
+    expect(useEditorStore.getState().selectedClipIds).toEqual([]);
+
+    // 5. Duplicating an off-timeline layer keeps the duplicate off-timeline
+    store.duplicateSelectedLayer();
+    state = useEditorStore.getState();
+    const dupId = state.selectedLayerIds[0];
+    expect(dupId).not.toBe('layer_b');
+    expect(state.document.timeline!.videoClips.some((c) => c.layerId === dupId)).toBe(false);
+    expect(state.document.timeline!.unplacedLayerIds).toContain(dupId);
+    store.undo(); // Undo duplicate
+
+    // 6. Placing layer_b back onto timeline at playhead (1200 ticks = 2s) creates clip & selects it
+    store.setPlayheadTick(1200);
+    const placedClipId = store.placeLayerOnTimeline('layer_b');
+    expect(placedClipId).toBeTruthy();
+    state = useEditorStore.getState();
+    const placedClip = state.document.timeline!.videoClips.find((c) => c.id === placedClipId)!;
+    expect(placedClip.layerId).toBe('layer_b');
+    expect(placedClip.inTick).toBe(1200);
+    expect(state.selectedClipIds).toEqual([placedClipId]);
+    expect(state.document.timeline!.unplacedLayerIds).toBeUndefined();
+
+    // 7. Lift-deleting selected clip removes it from timeline while keeping layer_b in Craft Layers & clearing selection
+    store.deleteSelectedClips();
+    state = useEditorStore.getState();
+    expect(state.document.timeline!.videoClips.some((c) => c.id === placedClipId)).toBe(false);
+    expect(state.document.layers.some((l) => l.id === 'layer_b')).toBe(true);
+    expect(state.selectedClipIds).toEqual([]);
+    expect(state.selectedLayerIds).toEqual([]);
+
+    // 8. Undo restores placed clip, Undo again unplaces it, Undo again restores original V2 track & clip!
+    store.undo();
+    expect(
+      useEditorStore.getState().document.timeline!.videoClips.some((c) => c.id === placedClipId)
+    ).toBe(true);
+    store.undo();
+    expect(
+      useEditorStore.getState().document.timeline!.videoClips.some((c) => c.layerId === 'layer_b')
+    ).toBe(false);
+    store.undo();
+    state = useEditorStore.getState();
+    expect(state.document.timeline!.tracks.some((t) => t.id === trackV2.id)).toBe(true);
+    expect(state.document.timeline!.videoClips.some((c) => c.id === clipB.id)).toBe(true);
+  });
+
   afterEach(() => {
     useEditorStore.getState().pause();
   });
