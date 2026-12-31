@@ -10,6 +10,8 @@ import {
   Eye,
   FlipHorizontal2,
   FlipVertical2,
+  Folder,
+  FolderPlus,
   ImagePlus,
   Link2,
   MousePointer2,
@@ -20,8 +22,10 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Ungroup,
   X,
 } from 'lucide-react';
+import { getGroupById } from '@core/document/groups';
 import { CROP_ASPECT_PRESETS } from '@core/geometry/crop';
 import { getToolsInGroup, toolRegistry } from '@core/registries/registry';
 import { evaluateVideoFrameAtTick } from '@core/timeline/evaluator';
@@ -85,6 +89,7 @@ export const CanvasWorkspace: React.FC = () => {
   const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
   const activeMaskTarget = useEditorStore((s) => s.activeMaskTarget);
   const selectedLayerIds = useEditorStore((s) => s.selectedLayerIds);
+  const selectedGroupIds = useEditorStore((s) => s.selectedGroupIds);
   const activeToolId = useEditorStore((s) => s.activeToolId);
   const toolParamsById = useEditorStore((s) => s.toolParamsById);
   const activeStroke = useEditorStore((s) => s.activeStroke);
@@ -113,6 +118,8 @@ export const CanvasWorkspace: React.FC = () => {
   const rotateSelectedLayers90 = useEditorStore((s) => s.rotateSelectedLayers90);
   const duplicateSelectedLayer = useEditorStore((s) => s.duplicateSelectedLayer);
   const deleteSelectedLayers = useEditorStore((s) => s.deleteSelectedLayers);
+  const groupSelectedLayers = useEditorStore((s) => s.groupSelectedLayers);
+  const ungroupLayers = useEditorStore((s) => s.ungroupLayers);
   const rerollLayerEdgeSeed = useEditorStore((s) => s.rerollLayerEdgeSeed);
   const setActiveTool = useEditorStore((s) => s.setActiveTool);
   const setToolParam = useEditorStore((s) => s.setToolParam);
@@ -241,6 +248,7 @@ export const CanvasWorkspace: React.FC = () => {
         showMaskOverlay,
         activeMaskTarget,
         selectedLayerIds,
+        selectedGroupIds,
         activeToolId,
         toolParams: toolParamsById[activeToolId] ?? {},
         activeStroke,
@@ -317,6 +325,7 @@ export const CanvasWorkspace: React.FC = () => {
     showMaskOverlay,
     activeMaskTarget,
     selectedLayerIds,
+    selectedGroupIds,
     activeToolId,
     toolParamsById,
     activeStroke,
@@ -352,11 +361,19 @@ export const CanvasWorkspace: React.FC = () => {
   const objParams = toolParamsById['mask-object'] ?? {};
 
   const ripMode = String(ripParams.ripMode ?? 'single');
+  const selectedGroup =
+    selectedGroupIds.length === 1
+      ? getGroupById(doc, selectedGroupIds[0])
+      : undefined;
+  const isCollectiveSelect =
+    Boolean(selectedGroup) || selectedLayerIds.length > 1;
   const primarySelectedId =
-    selectedLayerIds.length === 1 ? selectedLayerIds[0] : null;
+    !isCollectiveSelect && selectedLayerIds.length === 1
+      ? selectedLayerIds[0]
+      : null;
   const showSelectHud =
     activeToolId === 'select-transform' &&
-    primarySelectedId !== null &&
+    (primarySelectedId !== null || isCollectiveSelect) &&
     doc.layers.length > 0;
   const showContextHud =
     isCropActive || isCutGroupActive || isMaskGroupActive || showSelectHud;
@@ -996,6 +1013,140 @@ export const CanvasWorkspace: React.FC = () => {
                     <span>Develop</span>
                   </button>
                 )}
+              </>
+            ) : selectedGroup ? (
+              <>
+                <span className="hud-group-badge" title={`Selected Group (${selectedLayerIds.length} layers)`}>
+                  <Folder size={12} aria-hidden="true" />
+                  <span>{selectedGroup.name}</span>
+                </span>
+                <span className="hud-sep" />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Rotate Group 90 degrees counter-clockwise"
+                  title="Rotate Group 90° CCW"
+                  onClick={() => rotateSelectedLayers90('ccw')}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Rotate Group 90 degrees clockwise"
+                  title="Rotate Group 90° CW"
+                  onClick={() => rotateSelectedLayers90('cw')}
+                >
+                  <RotateCw size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Flip Group Horizontal"
+                  title="Flip Group Horizontal"
+                  onClick={() => flipSelectedLayers('x')}
+                >
+                  <FlipHorizontal2 size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Flip Group Vertical"
+                  title="Flip Group Vertical"
+                  onClick={() => flipSelectedLayers('y')}
+                >
+                  <FlipVertical2 size={13} aria-hidden="true" />
+                </button>
+                <span className="hud-sep" />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Ungroup Layers (Cmd/Ctrl+Shift+G)"
+                  onClick={() => ungroupLayers(selectedGroup.id)}
+                >
+                  <Ungroup size={13} aria-hidden="true" />
+                  <span>Ungroup</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Duplicate Group"
+                  title="Duplicate Group (Cmd/Ctrl+D)"
+                  onClick={duplicateSelectedLayer}
+                >
+                  <Copy size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  aria-label="Delete Group"
+                  title="Delete Group (Backspace)"
+                  onClick={deleteSelectedLayers}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                </button>
+              </>
+            ) : isCollectiveSelect ? (
+              <>
+                <span className="hud-group-badge">
+                  <span>{selectedLayerIds.length} selected</span>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  title="Group Selected Layers (Cmd/Ctrl+G)"
+                  onClick={() => groupSelectedLayers()}
+                >
+                  <FolderPlus size={13} aria-hidden="true" />
+                  <span>Group</span>
+                </button>
+                <span className="hud-sep" />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Rotate Selection 90 degrees counter-clockwise"
+                  title="Rotate 90° CCW"
+                  onClick={() => rotateSelectedLayers90('ccw')}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Rotate Selection 90 degrees clockwise"
+                  title="Rotate 90° CW"
+                  onClick={() => rotateSelectedLayers90('cw')}
+                >
+                  <RotateCw size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Flip Selection Horizontal"
+                  title="Flip Horizontal"
+                  onClick={() => flipSelectedLayers('x')}
+                >
+                  <FlipHorizontal2 size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Flip Selection Vertical"
+                  title="Flip Vertical"
+                  onClick={() => flipSelectedLayers('y')}
+                >
+                  <FlipVertical2 size={13} aria-hidden="true" />
+                </button>
+                <span className="hud-sep" />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  aria-label="Delete Selected Pieces"
+                  title="Delete Selected (Backspace)"
+                  onClick={deleteSelectedLayers}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                </button>
               </>
             ) : (
               primarySelectedId && (

@@ -1,11 +1,26 @@
 import type { FragmentLayer, Point2D, Transform2D } from '@core/document/types';
 import {
+  getGroupById,
+  getGroupMemberIds,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
+} from '@core/document/groups';
+import {
   resizeCropRectByHandle,
   resolveCropAspectRatio,
   type CropHandleId,
   type CropRectSource,
 } from '@core/geometry/crop';
 import { buildPresetShapeLoop, type CutoutMode, type PresetShapeKind } from '@core/geometry/cutAndRip';
+import {
+  computeSelectionOBB,
+  pointInOBB,
+  rotateGroupTransforms,
+  scaleGroupTransformsNonUniform,
+  scaleGroupTransformsUniform,
+  translateGroupTransforms,
+  type TransformTargetEntry,
+} from '@core/geometry/groupTransform';
 import { canvasToSource, distance, pointInPolygon } from '@core/geometry/polygon';
 import {
   stampBrushDabOnMask,
@@ -27,6 +42,7 @@ import {
   hitTestCropHandles,
   hitTestGizmoHandles,
   hitTestLayers,
+  hitTestOBBGizmoHandles,
   hitTestVideoClips,
   type GizmoHandleType,
   type ViewportCamera,
@@ -62,6 +78,16 @@ type InteractionMode =
       hasMoved: boolean;
     }
   | {
+      kind: 'move-group';
+      groupId?: string;
+      sessionKey: string;
+      startScreen: Point2D;
+      startCanvas: Point2D;
+      initialTransforms: Record<string, Transform2D>;
+      isTouch: boolean;
+      hasMoved: boolean;
+    }
+  | {
       kind: 'crop-handle';
       handle: CropHandleId;
       initialRect: CropRectSource;
@@ -77,6 +103,18 @@ type InteractionMode =
       handle: GizmoHandleType;
       sessionKey: string;
       initialTransform: Transform2D;
+      anchorCanvas: Point2D;
+      startCanvas: Point2D;
+      startRadius: number;
+      startAngle: number;
+    }
+  | {
+      kind: 'group-gizmo-handle';
+      groupId?: string;
+      handle: GizmoHandleType;
+      sessionKey: string;
+      initialTransforms: Record<string, Transform2D>;
+      initialGroupRotation: number;
       anchorCanvas: Point2D;
       startCanvas: Point2D;
       startRadius: number;
@@ -154,6 +192,7 @@ export class WorkspacePointerController {
   private mode: InteractionMode = { kind: 'idle' };
   private spacePressed = false;
   private penActive = false;
+  private lastClickInfo: { time: number; layerId: string; screenPt: Point2D } | null = null;
 
   constructor(getState: () => EditorStoreState) {
     this.getState = getState;
@@ -316,7 +355,7 @@ export class WorkspacePointerController {
       if (!targetLayerId) {
         const hit =
           isVideoMode && evalVideoFrame
-            ? hitTestVideoClips(evalVideoFrame, canvasPt, false)?.layer ?? null
+            ? hitTestVideoClips(evalVideoFrame, canvasPt, false, state.document)?.layer ?? null
             : hitTestLayers(state.document, canvasPt, false);
         if (hit) {
           state.selectLayers([hit.id]);
@@ -479,7 +518,7 @@ export class WorkspacePointerController {
         // Clicked outside active stamp gizmo: allow direct 1-click stamping from any cutout on canvas!
         const picked =
           isVideoMode && evalVideoFrame
-            ? hitTestVideoClips(evalVideoFrame, canvasPt, true)?.layer ?? null
+            ? hitTestVideoClips(evalVideoFrame, canvasPt, true, state.document)?.layer ?? null
             : hitTestLayers(state.document, canvasPt, true);
         const targetLayerId =
           state.selectedLayerIds.length > 0
@@ -501,7 +540,11 @@ export class WorkspacePointerController {
             mode: effectiveMode,
             featherCanvasPx: Number(objParams.feather ?? 1),
           });
-        } else if (picked && !targetLayerId && !picked.locked) {
+        } else if (
+          picked &&
+          !targetLayerId &&
+          !isLayerEffectivelyLocked(state.document, picked)
+        ) {
           state.selectLayers([picked.id]);
           state.pushToast(
             `Selected "${picked.name}" — now pick a cutout in the Cutouts list (or click one on canvas) to mask it`,
@@ -547,15 +590,19 @@ export class WorkspacePointerController {
           : null;
       const hitUnderCursor =
         isVideoMode && evalVideoFrame
-          ? hitTestVideoClips(evalVideoFrame, canvasPt, false)?.layer ?? null
+          ? hitTestVideoClips(evalVideoFrame, canvasPt, false, state.document)?.layer ?? null
           : hitTestLayers(state.document, canvasPt, false);
       const selectedLayer = targetLayerId
         ? state.document.layers.find((l) => l.id === targetLayerId)
         : undefined;
       const insideSelected = Boolean(
         selectedLayer &&
-          (isVideoMode || selectedLayer.visible) &&
-          !selectedLayer.locked &&
+          isLayerEffectivelyVisible(
+            state.document,
+            selectedLayer,
+            isVideoMode ? 'video' : 'photo'
+          ) &&
+          !isLayerEffectivelyLocked(state.document, selectedLayer) &&
           pointInPolygon(
             canvasToSource(canvasPt, resolveEffectiveTransform(selectedLayer)),
             selectedLayer.mask
@@ -637,7 +684,7 @@ export class WorkspacePointerController {
       // Clicking outside active crop box onto another photo switches crop target cleanly
       const hitTarget =
         isVideoMode && evalVideoFrame
-          ? hitTestVideoClips(evalVideoFrame, canvasPt, false)?.layer ?? null
+          ? hitTestVideoClips(evalVideoFrame, canvasPt, false, state.document)?.layer ?? null
           : hitTestLayers(state.document, canvasPt, false);
       if (hitTarget) {
         if (cropSess && cropSess.layerId !== hitTarget.id) {
@@ -651,7 +698,84 @@ export class WorkspacePointerController {
     }
 
     if (toolId === 'select-transform') {
-      if (state.selectedLayerIds.length === 1) {
+      const collectUnlockedEntries = (ids: readonly string[]): TransformTargetEntry[] => {
+        const setIds = new Set(ids);
+        if (isVideoMode && evalVideoFrame) {
+          return evalVideoFrame.videoClips
+            .filter(
+              (ev) =>
+                setIds.has(ev.layer.id) &&
+                !isLayerEffectivelyLocked(state.document, ev.layer) &&
+                !ev.track.locked
+            )
+            .map((ev) => ({
+              id: ev.layer.id,
+              mask: ev.layer.mask,
+              transform: ev.transform,
+            }));
+        }
+        return state.document.layers
+          .filter(
+            (l) =>
+              setIds.has(l.id) &&
+              isLayerEffectivelyVisible(state.document, l, 'photo') &&
+              !isLayerEffectivelyLocked(state.document, l)
+          )
+          .map((l) => ({
+            id: l.id,
+            mask: l.mask,
+            transform: l.transform,
+          }));
+      };
+
+      const activeSelectedGroup =
+        state.selectedGroupIds.length === 1
+          ? getGroupById(state.document, state.selectedGroupIds[0])
+          : undefined;
+      const useGroupGizmo =
+        Boolean(activeSelectedGroup) || state.selectedLayerIds.length > 1;
+      const activeUnlockedEntries = useGroupGizmo
+        ? collectUnlockedEntries(state.selectedLayerIds)
+        : [];
+      const activeGroupOBB =
+        useGroupGizmo && activeUnlockedEntries.length > 0
+          ? computeSelectionOBB(activeUnlockedEntries, activeSelectedGroup?.rotation ?? 0)
+          : null;
+
+      // 1. Hit-test active transform gizmo handles FIRST
+      if (useGroupGizmo && activeGroupOBB) {
+        const handle = hitTestOBBGizmoHandles(
+          activeGroupOBB,
+          canvasPt,
+          state.camera.zoom,
+          isTouch
+        );
+        if (handle) {
+          const initialTransforms: Record<string, Transform2D> = {};
+          for (const entry of activeUnlockedEntries) {
+            initialTransforms[entry.id] = { ...entry.transform };
+          }
+          const anchorCanvas: Point2D = [
+            activeGroupOBB.center[0],
+            activeGroupOBB.center[1],
+          ];
+          const dx = canvasPt[0] - anchorCanvas[0];
+          const dy = canvasPt[1] - anchorCanvas[1];
+          this.mode = {
+            kind: 'group-gizmo-handle',
+            groupId: activeSelectedGroup?.id,
+            handle,
+            sessionKey: `ggizmo:${activeSelectedGroup?.id ?? 'multi'}:${Date.now()}`,
+            initialTransforms,
+            initialGroupRotation: activeSelectedGroup?.rotation ?? 0,
+            anchorCanvas,
+            startCanvas: canvasPt,
+            startRadius: Math.max(8 / state.camera.zoom, Math.hypot(dx, dy)),
+            startAngle: Math.atan2(dy, dx),
+          };
+          return;
+        }
+      } else if (!useGroupGizmo && state.selectedLayerIds.length === 1) {
         const selected = state.document.layers.find(
           (l) => l.id === state.selectedLayerIds[0]
         );
@@ -660,8 +784,16 @@ export class WorkspacePointerController {
             ? evalVideoFrame.videoClips.find((v) => v.layer.id === selected?.id)
             : undefined;
         const canManipulate = isVideoMode
-          ? Boolean(evSelected && !evSelected.layer.locked && !evSelected.track.locked)
-          : Boolean(selected && selected.visible && !selected.locked);
+          ? Boolean(
+              evSelected &&
+                !isLayerEffectivelyLocked(state.document, evSelected.layer) &&
+                !evSelected.track.locked
+            )
+          : Boolean(
+              selected &&
+                isLayerEffectivelyVisible(state.document, selected, 'photo') &&
+                !isLayerEffectivelyLocked(state.document, selected)
+            );
 
         if (selected && canManipulate) {
           const activeTransform = evSelected ? evSelected.transform : selected.transform;
@@ -693,9 +825,111 @@ export class WorkspacePointerController {
         }
       }
 
-      if (isVideoMode && evalVideoFrame) {
-        const hitEv = hitTestVideoClips(evalVideoFrame, canvasPt, false);
-        if (hitEv) {
+      // 2. Hit-test top-most unlocked visible piece on canvas
+      const hitEv =
+        isVideoMode && evalVideoFrame
+          ? hitTestVideoClips(evalVideoFrame, canvasPt, false, state.document)
+          : null;
+      const hitLayer = isVideoMode
+        ? hitEv?.layer ?? null
+        : hitTestLayers(state.document, canvasPt, false);
+
+      const now = Date.now();
+      const isDoubleClick = Boolean(
+        hitLayer &&
+          this.lastClickInfo &&
+          this.lastClickInfo.layerId === hitLayer.id &&
+          now - this.lastClickInfo.time <= 360 &&
+          distance(screenPt, this.lastClickInfo.screenPt) <= 10
+      );
+      this.lastClickInfo = hitLayer
+        ? { time: now, layerId: hitLayer.id, screenPt }
+        : null;
+
+      if (hitLayer) {
+        const directSelectChild = isDoubleClick || e.metaKey || e.ctrlKey;
+        const hitGroup = hitLayer.groupId
+          ? getGroupById(state.document, hitLayer.groupId)
+          : undefined;
+
+        const alreadyEditingChildInSameGroup = Boolean(
+          hitGroup &&
+            state.selectedGroupIds.length === 0 &&
+            state.selectedLayerIds.length === 1 &&
+            state.document.layers.find((l) => l.id === state.selectedLayerIds[0])?.groupId ===
+              hitGroup.id
+        );
+
+        // Shift+Click toggles piece (or its group) in multi-selection
+        if (e.shiftKey) {
+          const toggleIds =
+            hitGroup && !directSelectChild
+              ? getGroupMemberIds(state.document, hitGroup.id)
+              : [hitLayer.id];
+          const allSelected = toggleIds.every((id) => state.selectedLayerIds.includes(id));
+          const nextIds = allSelected
+            ? state.selectedLayerIds.filter((id) => !toggleIds.includes(id))
+            : Array.from(new Set([...state.selectedLayerIds, ...toggleIds]));
+          state.selectLayers(nextIds);
+          this.mode = { kind: 'idle' };
+          return;
+        }
+
+        // Single-click on a grouped scrap selects and drags the entire Group (Photoshop / Figma feel)
+        if (hitGroup && !directSelectChild && !alreadyEditingChildInSameGroup) {
+          state.selectGroup(hitGroup.id);
+          const groupMembers = collectUnlockedEntries(
+            getGroupMemberIds(state.document, hitGroup.id)
+          );
+          if (groupMembers.length > 0) {
+            const initialTransforms: Record<string, Transform2D> = {};
+            for (const entry of groupMembers) {
+              initialTransforms[entry.id] = { ...entry.transform };
+            }
+            this.mode = {
+              kind: 'move-group',
+              groupId: hitGroup.id,
+              sessionKey: `gmove:${hitGroup.id}:${Date.now()}`,
+              startScreen: screenPt,
+              startCanvas: canvasPt,
+              initialTransforms,
+              isTouch,
+              hasMoved: false,
+            };
+          } else {
+            this.mode = { kind: 'idle' };
+          }
+          return;
+        }
+
+        // Dragging an already multi-selected piece moves the entire multi-selection together
+        if (
+          !directSelectChild &&
+          state.selectedLayerIds.length > 1 &&
+          state.selectedLayerIds.includes(hitLayer.id)
+        ) {
+          const entries = collectUnlockedEntries(state.selectedLayerIds);
+          if (entries.length > 1) {
+            const initialTransforms: Record<string, Transform2D> = {};
+            for (const entry of entries) {
+              initialTransforms[entry.id] = { ...entry.transform };
+            }
+            this.mode = {
+              kind: 'move-group',
+              groupId: activeSelectedGroup?.id,
+              sessionKey: `mmove:${Date.now()}`,
+              startScreen: screenPt,
+              startCanvas: canvasPt,
+              initialTransforms,
+              isTouch,
+              hasMoved: false,
+            };
+            return;
+          }
+        }
+
+        // Individual layer click (ungrouped, double-click, Cmd/Ctrl+click, or sibling inside open group)
+        if (isVideoMode && hitEv) {
           state.selectClips([hitEv.clip.id]);
           this.mode = {
             kind: 'move-layer',
@@ -708,30 +942,45 @@ export class WorkspacePointerController {
             hasMoved: false,
           };
         } else {
-          state.selectLayers([]);
-          state.selectClips([]);
-          this.mode = { kind: 'idle' };
+          state.selectLayers([hitLayer.id]);
+          this.mode = {
+            kind: 'move-layer',
+            layerId: hitLayer.id,
+            sessionKey: `move:${hitLayer.id}:${Date.now()}`,
+            startScreen: screenPt,
+            startCanvas: canvasPt,
+            initialTransform: { ...hitLayer.transform },
+            isTouch,
+            hasMoved: false,
+          };
         }
         return;
       }
 
-      const hit = hitTestLayers(state.document, canvasPt, false);
-      if (hit) {
-        state.selectLayers([hit.id]);
+      // 3. Clicked empty space inside active Group/Multi-Selection OBB -> drag the group smoothly!
+      if (useGroupGizmo && activeGroupOBB && pointInOBB(canvasPt, activeGroupOBB)) {
+        const initialTransforms: Record<string, Transform2D> = {};
+        for (const entry of activeUnlockedEntries) {
+          initialTransforms[entry.id] = { ...entry.transform };
+        }
         this.mode = {
-          kind: 'move-layer',
-          layerId: hit.id,
-          sessionKey: `move:${hit.id}:${Date.now()}`,
+          kind: 'move-group',
+          groupId: activeSelectedGroup?.id,
+          sessionKey: `gmove:${activeSelectedGroup?.id ?? 'multi'}:${Date.now()}`,
           startScreen: screenPt,
           startCanvas: canvasPt,
-          initialTransform: { ...hit.transform },
+          initialTransforms,
           isTouch,
           hasMoved: false,
         };
-      } else {
-        state.selectLayers([]);
-        this.mode = { kind: 'idle' };
+        return;
       }
+
+      state.selectLayers([]);
+      if (isVideoMode) {
+        state.selectClips([]);
+      }
+      this.mode = { kind: 'idle' };
       return;
     }
 
@@ -1033,6 +1282,98 @@ export class WorkspacePointerController {
           }),
           sessionKey
         );
+      }
+      return;
+    }
+
+    if (this.mode.kind === 'move-group') {
+      if (!this.mode.hasMoved) {
+        const deadzone = this.mode.isTouch ? 6 : 3;
+        if (distance(screenPt, this.mode.startScreen) < deadzone) {
+          return;
+        }
+        this.mode.hasMoved = true;
+      }
+      const dx = canvasPt[0] - this.mode.startCanvas[0];
+      const dy = canvasPt[1] - this.mode.startCanvas[1];
+      const nextMap = translateGroupTransforms(this.mode.initialTransforms, dx, dy);
+      state.transformSelectionInteractive(nextMap, {
+        label: 'Move Group',
+        coalesceKey: this.mode.sessionKey,
+      });
+      return;
+    }
+
+    if (this.mode.kind === 'group-gizmo-handle') {
+      const {
+        groupId,
+        handle,
+        sessionKey,
+        initialTransforms,
+        initialGroupRotation,
+        anchorCanvas,
+        startCanvas,
+        startRadius,
+        startAngle,
+      } = this.mode;
+      const dx = canvasPt[0] - anchorCanvas[0];
+      const dy = canvasPt[1] - anchorCanvas[1];
+
+      if (handle === 'rotate') {
+        const currentAngle = Math.atan2(dy, dx);
+        let delta = currentAngle - startAngle;
+        if (e.shiftKey) {
+          const snap = Math.PI / 12;
+          const snappedRot = Math.round((initialGroupRotation + delta) / snap) * snap;
+          delta = snappedRot - initialGroupRotation;
+        }
+        const nextMap = rotateGroupTransforms(initialTransforms, anchorCanvas, delta);
+        state.transformSelectionInteractive(nextMap, {
+          label: 'Rotate Group',
+          coalesceKey: sessionKey,
+          groupId,
+          nextGroupRotation: groupId ? initialGroupRotation + delta : undefined,
+        });
+        return;
+      }
+
+      const selectParams = state.toolParamsById['select-transform'] ?? {};
+      const lockAspect = e.shiftKey
+        ? !Boolean(selectParams.lockAspect ?? true)
+        : Boolean(selectParams.lockAspect ?? true);
+
+      if (lockAspect) {
+        const curRadius = Math.hypot(dx, dy);
+        const ratio = Math.max(0.04, curRadius / startRadius);
+        const nextMap = scaleGroupTransformsUniform(initialTransforms, anchorCanvas, ratio);
+        state.transformSelectionInteractive(nextMap, {
+          label: 'Scale Group',
+          coalesceKey: sessionKey,
+        });
+      } else {
+        const cos = Math.cos(initialGroupRotation);
+        const sin = Math.sin(initialGroupRotation);
+        const sdx = startCanvas[0] - anchorCanvas[0];
+        const sdy = startCanvas[1] - anchorCanvas[1];
+        const startLocalX = Math.abs(sdx * cos + sdy * sin);
+        const startLocalY = Math.abs(-sdx * sin + sdy * cos);
+        const curLocalX = Math.abs(dx * cos + dy * sin);
+        const curLocalY = Math.abs(-dx * sin + dy * cos);
+
+        const ratioX = startLocalX > 4 ? Math.max(0.05, curLocalX / startLocalX) : 1;
+        const ratioY = startLocalY > 4 ? Math.max(0.05, curLocalY / startLocalY) : 1;
+
+        const nextMap = scaleGroupTransformsNonUniform(
+          initialTransforms,
+          anchorCanvas,
+          ratioX,
+          ratioY,
+          initialGroupRotation
+        );
+        state.transformSelectionInteractive(nextMap, {
+          label: 'Scale Group',
+          coalesceKey: sessionKey,
+        });
       }
       return;
     }

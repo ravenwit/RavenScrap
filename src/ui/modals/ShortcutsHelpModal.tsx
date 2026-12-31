@@ -74,7 +74,7 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
     items: [
       { keys: ['V'], action: 'Select & Transform Tool' },
       { keys: ['K'], action: 'Crop & Straighten Tool', detail: 'Enter to Apply · Esc to Cancel · Arrows pan crop box' },
-      { keys: ['←', '→', '↑', '↓'], action: 'Nudge Selected Piece (1px)', detail: 'Shift + Arrows for 10px · Alt + Arrows in Video Mode' },
+      { keys: ['←', '→', '↑', '↓'], action: 'Nudge Selected Piece or Group (1px)', detail: 'Shift + Arrows for 10px · Alt + Arrows in Video Mode' },
       { keys: ['C'], action: 'Cut Group (Rip / Freehand / Shape)', detail: 'Press again or Shift+C to cycle' },
       { keys: ['R', 'L', 'S'], action: 'Direct Cut Tools', detail: 'Rip Line / Freehand Lasso / Shape Cut' },
       { keys: ['M'], action: 'Mask Group (Brush / Gradient / Wand)', detail: 'Press again or Shift+M to cycle' },
@@ -87,13 +87,26 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
     ],
   },
   {
+    id: 'groups-and-develop',
+    title: 'Layer Groups & Develop Copy / Paste',
+    category: 'photo',
+    items: [
+      { keys: ['Cmd / Ctrl', 'G'], action: 'Group Selected Layers', detail: 'Combine into a collapsible folder for collective transform & visibility' },
+      { keys: ['Cmd / Ctrl', 'Shift', 'G'], action: 'Ungroup Selected Group', detail: 'Dissolve folder while keeping all member layers intact' },
+      { keys: ['Shift', 'Click'], action: 'Multi-Select Layers', detail: 'Toggle layers on canvas or select a range in the Layers list' },
+      { keys: ['Double-Click'], action: 'Select Layer Inside Group', detail: 'Edit an individual piece on canvas without ungrouping (or Cmd/Ctrl + Click)' },
+      { keys: ['Cmd / Ctrl', 'Shift', 'C'], action: 'Copy Develop Settings', detail: 'Copies Tone, Curves, HSL, Grading, Details & Grain from active layer or mask' },
+      { keys: ['Cmd / Ctrl', 'Shift', 'V'], action: 'Paste Develop Settings', detail: 'Pastes onto any other layer, local adjustment mask, or entire group' },
+    ],
+  },
+  {
     id: 'general',
     title: 'Workspace & History',
     category: 'general',
     items: [
       { keys: ['Cmd / Ctrl', 'Z'], action: 'Undo' },
       { keys: ['Cmd / Ctrl', 'Shift', 'Z'], action: 'Redo', detail: 'Also Cmd/Ctrl + Y' },
-      { keys: ['Cmd / Ctrl', 'D'], action: 'Duplicate Selected Layer' },
+      { keys: ['Cmd / Ctrl', 'D'], action: 'Duplicate Selected Layer or Group' },
       {
         keys: ['Cmd / Ctrl', 'Shift', 'E'],
         action: 'Snap Artboard / Video Frame to Layer',

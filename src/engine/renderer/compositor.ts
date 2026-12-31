@@ -5,7 +5,17 @@ import {
   type ProjectDocument,
   type Transform2D,
 } from '@core/document/types';
+import {
+  getGroupById,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
+} from '@core/document/groups';
 import type { CropHandleId } from '@core/geometry/crop';
+import {
+  computeSelectionOBB,
+  type SelectionOBB,
+  type TransformTargetEntry,
+} from '@core/geometry/groupTransform';
 import {
   canvasToSource,
   distance,
@@ -51,6 +61,60 @@ export interface GizmoHandles {
   corners: Record<'nw' | 'ne' | 'se' | 'sw', Point2D>;
   rotateHandle: Point2D;
   topCenter: Point2D;
+}
+
+export function getOBBGizmoHandles(
+  obb: SelectionOBB,
+  viewportZoom: number
+): GizmoHandles {
+  const { nw, ne, se, sw } = obb.corners;
+  const topCenter: Point2D = [(nw[0] + ne[0]) * 0.5, (nw[1] + ne[1]) * 0.5];
+  const bottomCenter: Point2D = [(sw[0] + se[0]) * 0.5, (sw[1] + se[1]) * 0.5];
+
+  let upX = topCenter[0] - bottomCenter[0];
+  let upY = topCenter[1] - bottomCenter[1];
+  const len = Math.hypot(upX, upY);
+  if (len > 1e-4) {
+    upX /= len;
+    upY /= len;
+  } else {
+    upX = Math.sin(obb.angle);
+    upY = -Math.cos(obb.angle);
+  }
+
+  const stemLen = 30 / Math.max(0.05, viewportZoom);
+  const rotateHandle: Point2D = [
+    topCenter[0] + upX * stemLen,
+    topCenter[1] + upY * stemLen,
+  ];
+
+  return {
+    corners: { nw, ne, se, sw },
+    rotateHandle,
+    topCenter,
+  };
+}
+
+export function hitTestOBBGizmoHandles(
+  obb: SelectionOBB,
+  canvasPt: Point2D,
+  viewportZoom: number,
+  isTouch: boolean
+): GizmoHandleType | null {
+  const handles = getOBBGizmoHandles(obb, viewportZoom);
+  const hitRadius = (isTouch ? 23 : 11) / Math.max(0.05, viewportZoom);
+
+  if (distance(canvasPt, handles.rotateHandle) <= hitRadius) {
+    return 'rotate';
+  }
+
+  const order: ('nw' | 'ne' | 'se' | 'sw')[] = ['nw', 'ne', 'se', 'sw'];
+  for (const key of order) {
+    if (distance(canvasPt, handles.corners[key]) <= hitRadius) {
+      return key;
+    }
+  }
+  return null;
 }
 
 export function getLayerGizmoHandles(
@@ -124,8 +188,8 @@ export function hitTestLayers(
 ): FragmentLayer | null {
   for (let i = doc.layers.length - 1; i >= 0; i--) {
     const layer = doc.layers[i];
-    if (!layer.visible) continue;
-    if (layer.locked && !includeLocked) continue;
+    if (!isLayerEffectivelyVisible(doc, layer, 'photo')) continue;
+    if (!includeLocked && isLayerEffectivelyLocked(doc, layer)) continue;
     const srcPt = canvasToSource(canvasPt, layer.transform);
     if (pointInPolygon(srcPt, layer.mask)) {
       return layer;
@@ -137,11 +201,13 @@ export function hitTestLayers(
 export function hitTestVideoClips(
   frame: EvaluatedTimelineFrame,
   canvasPt: Point2D,
-  includeLocked = false
+  includeLocked = false,
+  doc?: Pick<ProjectDocument, 'groups'>
 ): EvaluatedVideoClip | null {
   for (let i = frame.videoClips.length - 1; i >= 0; i--) {
     const ev = frame.videoClips[i];
-    if (!includeLocked && (ev.layer.locked || ev.track.locked)) continue;
+    const layerLocked = doc ? isLayerEffectivelyLocked(doc, ev.layer) : ev.layer.locked;
+    if (!includeLocked && (layerLocked || ev.track.locked)) continue;
     const srcPt = canvasToSource(canvasPt, ev.transform);
     if (pointInPolygon(srcPt, ev.layer.mask)) {
       return ev;
@@ -356,6 +422,92 @@ function drawSelectionGizmo(
     ctx.lineWidth = 2 * inv;
     ctx.strokeStyle = '#18181b';
     ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawGroupSelectionGizmo(
+  ctx: CanvasRenderingContext2D,
+  obb: SelectionOBB,
+  viewportZoom: number,
+  groupLabel?: string
+): void {
+  const inv = 1 / Math.max(0.05, viewportZoom);
+  const handles = getOBBGizmoHandles(obb, viewportZoom);
+  const { nw, ne, se, sw } = handles.corners;
+
+  ctx.save();
+
+  // Outer soft contrast stroke + crisp dashed amber OBB frame
+  ctx.beginPath();
+  ctx.moveTo(nw[0], nw[1]);
+  ctx.lineTo(ne[0], ne[1]);
+  ctx.lineTo(se[0], se[1]);
+  ctx.lineTo(sw[0], sw[1]);
+  ctx.closePath();
+  ctx.lineWidth = 3 * inv;
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+  ctx.stroke();
+
+  ctx.lineWidth = 1.6 * inv;
+  ctx.strokeStyle = '#f59e0b';
+  ctx.setLineDash([6 * inv, 4 * inv]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Rotation stem & knob
+  ctx.beginPath();
+  ctx.moveTo(handles.topCenter[0], handles.topCenter[1]);
+  ctx.lineTo(handles.rotateHandle[0], handles.rotateHandle[1]);
+  ctx.lineWidth = 1.8 * inv;
+  ctx.strokeStyle = '#f59e0b';
+  ctx.stroke();
+
+  const handleRadius = 5.8 * inv;
+  for (const pt of [nw, ne, se, sw]) {
+    ctx.beginPath();
+    ctx.arc(pt[0], pt[1], handleRadius, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = 2 * inv;
+    ctx.strokeStyle = '#d97706';
+    ctx.stroke();
+  }
+
+  ctx.beginPath();
+  ctx.arc(handles.rotateHandle[0], handles.rotateHandle[1], 6.8 * inv, 0, Math.PI * 2);
+  ctx.fillStyle = '#f59e0b';
+  ctx.fill();
+  ctx.lineWidth = 2 * inv;
+  ctx.strokeStyle = '#18181b';
+  ctx.stroke();
+
+  // Subtle group name pill near top-left corner when transforming a named Group
+  if (groupLabel) {
+    const minY = Math.min(nw[1], ne[1], se[1], sw[1]);
+    const minX = Math.min(nw[0], ne[0], se[0], sw[0]);
+    const fontSize = Math.max(9, Math.round(10.5 * inv));
+    ctx.font = `600 ${fontSize}px Inter, -apple-system, sans-serif`;
+    const textW = ctx.measureText(groupLabel).width;
+    const padX = 7 * inv;
+    const pillH = 18 * inv;
+    const pillW = textW + padX * 2;
+    const pillX = minX;
+    const pillY = minY - pillH - 8 * inv;
+
+    ctx.fillStyle = 'rgba(24, 24, 30, 0.9)';
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+    ctx.lineWidth = 1.1 * inv;
+    ctx.beginPath();
+    ctx.roundRect(pillX, pillY, pillW, pillH, 5 * inv);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fde68a';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(groupLabel, pillX + padX, pillY + pillH * 0.5);
   }
 
   ctx.restore();
@@ -742,6 +894,7 @@ export interface ViewportRenderParams {
   showMaskOverlay: boolean;
   activeMaskTarget: { kind: 'global' } | { kind: 'layer-mask' } | { kind: 'adjustment-mask'; id: string };
   selectedLayerIds: string[];
+  selectedGroupIds?: string[];
   activeToolId: string;
   toolParams: Record<string, unknown>;
   activeStroke: Point2D[];
@@ -780,6 +933,7 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     showMaskOverlay,
     activeMaskTarget,
     selectedLayerIds,
+    selectedGroupIds = [],
     activeToolId,
     toolParams,
     activeStroke,
@@ -1000,7 +1154,7 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     bgPlugin.renderBackground(ctx, cw, ch, doc.canvas.background.params, false);
 
     for (const layer of doc.layers) {
-      if (!layer.visible) continue;
+      if (!isLayerEffectivelyVisible(doc, layer, 'photo')) continue;
       if (activeCropGizmo && activeCropGizmo.layerId === layer.id) continue;
       const asset = assets.get(layer.assetId);
       if (!asset) continue;
@@ -1026,7 +1180,9 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
 
     if (showMaskOverlay && selectedLayerIds.length > 0 && activeMaskTarget.kind !== 'global') {
       const primary = doc.layers.find(
-        (l) => l.id === selectedLayerIds[selectedLayerIds.length - 1] && l.visible
+        (l) =>
+          l.id === selectedLayerIds[selectedLayerIds.length - 1] &&
+          isLayerEffectivelyVisible(doc, l, 'photo')
       );
       if (primary) {
         if (activeMaskTarget.kind === 'layer-mask' && primary.layerMask) {
@@ -1048,15 +1204,60 @@ export function renderViewportFrame(params: ViewportRenderParams): void {
     ctx.lineWidth = 1 / Math.max(0.05, camera.zoom);
     ctx.strokeRect(0, 0, cw, ch);
 
-    selectedLayersForOverlay = doc.layers.filter((l) => selectedSet.has(l.id) && l.visible);
+    selectedLayersForOverlay = doc.layers.filter(
+      (l) => selectedSet.has(l.id) && isLayerEffectivelyVisible(doc, l, 'photo')
+    );
   }
 
   // 3. Selection outlines & transform handles (hidden while playing video or actively cropping)
-  if (!isPlaying && !activeCropGizmo) {
-    const showTransformHandles =
-      activeToolId === 'select-transform' && selectedLayersForOverlay.length === 1;
-    for (const layer of selectedLayersForOverlay) {
-      drawSelectionGizmo(ctx, layer, camera.zoom, showTransformHandles);
+  if (!isPlaying && !activeCropGizmo && selectedLayersForOverlay.length > 0) {
+    const activeSelectedGroup =
+      selectedGroupIds.length === 1 ? getGroupById(doc, selectedGroupIds[0]) : undefined;
+    const useGroupGizmo =
+      Boolean(activeSelectedGroup) || selectedLayersForOverlay.length > 1;
+
+    if (useGroupGizmo) {
+      for (const layer of selectedLayersForOverlay) {
+        drawSelectionGizmo(ctx, layer, camera.zoom, false);
+      }
+      if (activeToolId === 'select-transform') {
+        const lockedVideoLayerIds =
+          isVideoMode && evaluatedVideoFrame
+            ? new Set(
+                evaluatedVideoFrame.videoClips
+                  .filter((ev) => ev.track.locked)
+                  .map((ev) => ev.layer.id)
+              )
+            : null;
+        const unlockedEntries: TransformTargetEntry[] = selectedLayersForOverlay
+          .filter(
+            (l) =>
+              !isLayerEffectivelyLocked(doc, l) &&
+              !(lockedVideoLayerIds && lockedVideoLayerIds.has(l.id))
+          )
+          .map((l) => ({
+            id: l.id,
+            mask: l.mask,
+            transform: l.transform,
+          }));
+        const obb = computeSelectionOBB(
+          unlockedEntries,
+          activeSelectedGroup?.rotation ?? 0
+        );
+        if (obb) {
+          drawGroupSelectionGizmo(
+            ctx,
+            obb,
+            camera.zoom,
+            activeSelectedGroup?.name
+          );
+        }
+      }
+    } else {
+      const onlyLayer = selectedLayersForOverlay[0];
+      const showTransformHandles =
+        activeToolId === 'select-transform' && !isLayerEffectivelyLocked(doc, onlyLayer);
+      drawSelectionGizmo(ctx, onlyLayer, camera.zoom, showTransformHandles);
     }
   }
 
@@ -1256,7 +1457,7 @@ export async function renderFullResolutionExport(params: {
   const scratchCanvas = document.createElement('canvas');
   try {
     for (const layer of doc.layers) {
-      if (!layer.visible) continue;
+      if (!isLayerEffectivelyVisible(doc, layer, 'photo')) continue;
       const asset = assets.get(layer.assetId);
       if (!asset) continue;
 
@@ -1331,7 +1532,7 @@ export async function renderPhotoArtboardSnapshot(params: {
   const scratchCanvas = document.createElement('canvas');
   try {
     for (const layer of doc.layers) {
-      if (!layer.visible) continue;
+      if (!isLayerEffectivelyVisible(doc, layer, 'photo')) continue;
       const asset = assets.get(layer.assetId);
       if (!asset) continue;
 

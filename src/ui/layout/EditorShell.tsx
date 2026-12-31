@@ -130,6 +130,30 @@ export const EditorShell: React.FC = () => {
         return;
       }
 
+      // Photoshop-style Layer Grouping: Cmd/Ctrl+G (Group) & Cmd/Ctrl+Shift+G (Ungroup)
+      if (isMod && !e.altKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          state.ungroupLayers();
+        } else {
+          state.groupSelectedLayers();
+        }
+        return;
+      }
+
+      // Lightroom-style Copy / Paste Develop Settings: Cmd/Ctrl+Shift+C & Cmd/Ctrl+Shift+V
+      if (isMod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        state.copyDevelopSettings();
+        return;
+      }
+
+      if (isMod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        state.pasteDevelopSettings();
+        return;
+      }
+
       // Snap current Artboard / Video Frame to a new image layer (Cmd/Ctrl+Shift+E, +Alt for transparent layers only)
       if (isMod && e.shiftKey && e.key.toLowerCase() === 'e') {
         e.preventDefault();

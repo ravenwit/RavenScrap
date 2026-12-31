@@ -10,6 +10,7 @@ import {
   type VideoClip,
 } from '@core/document/types';
 import { syncTimelineWithLayers } from '@core/document/migrations';
+import { normalizeLayerGroups } from '@core/document/groups';
 import { ticksPerFrame } from '@core/timeline/timebase';
 import type { DocumentCommand } from './history';
 
@@ -18,7 +19,7 @@ function uid(prefix = 'cmd'): string {
 }
 
 /**
- * Generic snapshot-diff command on `layers` (and optionally `assets` or `canvas`),
+ * Generic snapshot-diff command on `layers`, `groups`, `timeline` (and optionally `assets` or `canvas`),
  * storing only lightweight JSON metadata/polygons (a few KB per step, zero pixel buffers)
  * and supporting seamless gesture coalescing!
  */
@@ -42,6 +43,7 @@ export function createDocumentPatchCommand(params: {
     canvas: beforeDoc.canvas,
     assets: beforeDoc.assets,
     layers: beforeDoc.layers,
+    groups: beforeDoc.groups,
     timeline: beforeDoc.timeline,
     name: beforeDoc.name,
   };
@@ -51,6 +53,7 @@ export function createDocumentPatchCommand(params: {
     canvas: afterDoc.canvas,
     assets: afterDoc.assets,
     layers: afterDoc.layers,
+    groups: afterDoc.groups,
     timeline: afterDoc.timeline,
     name: afterDoc.name,
   };
@@ -72,6 +75,7 @@ export function createDocumentPatchCommand(params: {
         canvas: snapAfter.canvas,
         assets: snapAfter.assets,
         layers: snapAfter.layers,
+        groups: snapAfter.groups,
         timeline: snapAfter.timeline,
       };
     },
@@ -83,6 +87,7 @@ export function createDocumentPatchCommand(params: {
         canvas: snapBefore.canvas,
         assets: snapBefore.assets,
         layers: snapBefore.layers,
+        groups: snapBefore.groups,
         timeline: snapBefore.timeline,
       };
     },
@@ -100,6 +105,7 @@ export function createDocumentPatchCommand(params: {
           canvas: nextAfter.canvas,
           assets: nextAfter.assets,
           layers: nextAfter.layers,
+          groups: nextAfter.groups,
           timeline: nextAfter.timeline,
           name: nextAfter.name,
         },
@@ -152,7 +158,7 @@ export function createReplaceLayerCommand(
     label,
     coalesceKey,
     beforeDoc: doc,
-    afterDoc: { ...doc, layers: nextLayers },
+    afterDoc: normalizeLayerGroups({ ...doc, layers: nextLayers }),
   });
 }
 
@@ -181,7 +187,7 @@ export function createDeleteLayersCommand(
   return createDocumentPatchCommand({
     label: layerIds.length === 1 ? 'Delete Piece' : `Delete ${layerIds.length} Pieces`,
     beforeDoc: doc,
-    afterDoc: { ...doc, layers: nextLayers },
+    afterDoc: normalizeLayerGroups({ ...doc, layers: nextLayers }),
   });
 }
 

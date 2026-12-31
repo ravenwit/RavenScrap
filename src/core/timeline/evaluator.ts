@@ -14,6 +14,7 @@ import {
   type VideoClip,
 } from '@core/document/types';
 import { createDefaultTimelineDocument } from '@core/document/migrations';
+import { isLayerEffectivelyVisible } from '@core/document/groups';
 import { evaluateAudioFadeCurve, evaluateChannel } from './keyframes';
 import { clampSpeed, mapTimelineTickToSourceTick } from './timebase';
 
@@ -498,7 +499,7 @@ export function evaluateVideoFrameAtTick(
 
     const layer = layerById.get(clip.layerId);
     if (!layer) continue;
-    if (layer.visibleInVideo === false) continue;
+    if (!isLayerEffectivelyVisible(doc, layer, 'video')) continue;
 
     const evaluated = evaluateSingleVideoClipAtTick(doc, clip, track, layer, safeTick);
     activeVideo.push({

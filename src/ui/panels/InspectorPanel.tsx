@@ -11,14 +11,20 @@ import {
   ChevronDown,
   ChevronRight,
   Clapperboard,
+  ClipboardPaste,
+  Copy,
   Crop,
   Dices,
   Eye,
+  EyeOff,
   FlipHorizontal2,
   FlipVertical2,
+  Folder,
+  FolderPlus,
   Image as ImageIcon,
   Layers,
   Link2,
+  Lock,
   Maximize2,
   Minimize2,
   Paintbrush,
@@ -27,10 +33,17 @@ import {
   RotateCw,
   Scissors,
   Sliders,
+  Ungroup,
   Unlink2,
+  Unlock,
   Wand2,
   X,
 } from 'lucide-react';
+import {
+  getGroupById,
+  getGroupLayers,
+  isGroupVisibleInMode,
+} from '@core/document/groups';
 import {
   createDefaultColorAdjustments,
   createDefaultColorGrading,
@@ -47,8 +60,19 @@ import {
   CROP_ASPECT_PRESETS,
   isLayerCropped,
 } from '@core/geometry/crop';
+import {
+  computeSelectionOBB,
+  type TransformTargetEntry,
+} from '@core/geometry/groupTransform';
 import { getPolygonBounds } from '@core/geometry/polygon';
 import { computeRgbaHistogram, isNeutralCurves } from '@core/imaging/curves';
+import {
+  ALL_DEVELOP_MODULES,
+  DEVELOP_MODULE_LIST,
+  getModifiedDevelopModules,
+  isDevelopModuleModified,
+  type DevelopModuleKey,
+} from '@core/imaging/developClipboard';
 import {
   isNeutralColorGrading,
   isNeutralHslMixer,
@@ -112,6 +136,7 @@ interface CollapsibleCardProps {
   isModified?: boolean;
   onToggle: () => void;
   onReset?: () => void;
+  onCopy?: () => void;
   children: React.ReactNode;
 }
 
@@ -124,6 +149,7 @@ const CollapsibleCard: React.FC<CollapsibleCardProps> = ({
   isModified,
   onToggle,
   onReset,
+  onCopy,
   children,
 }) => (
   <section className={`figma-collapsible ${isOpen ? 'open' : 'closed'}`}>
@@ -133,19 +159,35 @@ const CollapsibleCard: React.FC<CollapsibleCardProps> = ({
         <span>{title}</span>
         {isModified && <span className="mod-dot" />}
       </div>
-      {onReset && isModified && (
-        <button
-          type="button"
-          className="icon-toggle"
-          title={`Reset ${title}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onReset();
-          }}
-        >
-          <RotateCcw size={12} />
-        </button>
-      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+        {onCopy && (
+          <button
+            type="button"
+            className="icon-toggle"
+            aria-label={`Copy ${title} settings`}
+            title={`Copy ${title} settings only`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCopy();
+            }}
+          >
+            <Copy size={11} />
+          </button>
+        )}
+        {onReset && isModified && (
+          <button
+            type="button"
+            className="icon-toggle"
+            title={`Reset ${title}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onReset();
+            }}
+          >
+            <RotateCcw size={12} />
+          </button>
+        )}
+      </div>
     </div>
     {isOpen && <div className="figma-collapsible-body">{children}</div>}
   </section>
@@ -154,6 +196,7 @@ const CollapsibleCard: React.FC<CollapsibleCardProps> = ({
 export const InspectorPanel: React.FC = () => {
   const doc = useEditorStore((s) => s.document);
   const selectedLayerIds = useEditorStore((s) => s.selectedLayerIds);
+  const selectedGroupIds = useEditorStore((s) => s.selectedGroupIds);
   const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
   const workspaceMode = useEditorStore((s) => s.workspaceMode);
   const playheadTick = useEditorStore((s) => s.playheadTick);
@@ -163,6 +206,7 @@ export const InspectorPanel: React.FC = () => {
   const activeCropSession = useEditorStore((s) => s.activeCropSession);
   const compareOriginalLayerId = useEditorStore((s) => s.compareOriginalLayerId);
   const activeMaskTarget = useEditorStore((s) => s.activeMaskTarget);
+  const developClipboard = useEditorStore((s) => s.developClipboard);
   const fragmentCache = useEditorStore((s) => s.fragmentCache);
   const assets = useEditorStore((s) => s.assets);
 
@@ -179,6 +223,20 @@ export const InspectorPanel: React.FC = () => {
   const alignSelectedLayersToFrame = useEditorStore((s) => s.alignSelectedLayersToFrame);
   const fitSelectedLayersToFrame = useEditorStore((s) => s.fitSelectedLayersToFrame);
   const setLayerTargetDimension = useEditorStore((s) => s.setLayerTargetDimension);
+  const setSelectionTargetDimension = useEditorStore(
+    (s) => s.setSelectionTargetDimension
+  );
+  const setSelectionCenter = useEditorStore((s) => s.setSelectionCenter);
+  const setSelectionUniformScale = useEditorStore((s) => s.setSelectionUniformScale);
+  const setSelectionRotationRad = useEditorStore((s) => s.setSelectionRotationRad);
+  const groupSelectedLayers = useEditorStore((s) => s.groupSelectedLayers);
+  const ungroupLayers = useEditorStore((s) => s.ungroupLayers);
+  const renameGroup = useEditorStore((s) => s.renameGroup);
+  const toggleGroupVisibility = useEditorStore((s) => s.toggleGroupVisibility);
+  const toggleGroupLock = useEditorStore((s) => s.toggleGroupLock);
+  const copyDevelopSettings = useEditorStore((s) => s.copyDevelopSettings);
+  const pasteDevelopSettings = useEditorStore((s) => s.pasteDevelopSettings);
+  const clearDevelopClipboard = useEditorStore((s) => s.clearDevelopClipboard);
   const beginCropSession = useEditorStore((s) => s.beginCropSession);
   const updateCropSessionRect = useEditorStore((s) => s.updateCropSessionRect);
   const setCropAspectPreset = useEditorStore((s) => s.setCropAspectPreset);
@@ -218,6 +276,10 @@ export const InspectorPanel: React.FC = () => {
   const [customSeqW, setCustomSeqW] = useState<string | null>(null);
   const [customSeqH, setCustomSeqH] = useState<string | null>(null);
   const [snapDurDraft, setSnapDurDraft] = useState<string | null>(null);
+  const [showSelectivePaste, setShowSelectivePaste] = useState(false);
+  const [selectedPasteModules, setSelectedPasteModules] = useState<DevelopModuleKey[]>([
+    ...ALL_DEVELOP_MODULES,
+  ]);
 
   // All 6 Develop modules open cleanly and scroll naturally; user can collapse/expand freely
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -246,15 +308,93 @@ export const InspectorPanel: React.FC = () => {
   };
 
   const activeTool = toolRegistry.get(activeToolId);
+  const selectedGroup =
+    selectedGroupIds.length === 1
+      ? getGroupById(doc, selectedGroupIds[0])
+      : undefined;
+  const isCollectiveSelection =
+    Boolean(selectedGroup) || selectedLayerIds.length > 1;
+
   const selectedLayer =
-    selectedLayerIds.length > 0
+    !isCollectiveSelection && selectedLayerIds.length > 0
       ? doc.layers.find((l) => l.id === selectedLayerIds[selectedLayerIds.length - 1])
       : undefined;
 
+  const collectiveMembers = useMemo(() => {
+    if (!isCollectiveSelection) return [];
+    if (selectedGroup) return getGroupLayers(doc, selectedGroup.id);
+    const idSet = new Set(selectedLayerIds);
+    return doc.layers.filter((l) => idSet.has(l.id));
+  }, [isCollectiveSelection, selectedGroup, doc, selectedLayerIds]);
+
+  const collectiveMetrics = useMemo(() => {
+    if (!isCollectiveSelection || collectiveMembers.length === 0) return null;
+    const entries: TransformTargetEntry[] = collectiveMembers.map((layer) => {
+      if (workspaceMode !== 'video' || !doc.timeline) {
+        return { id: layer.id, mask: layer.mask, transform: layer.transform };
+      }
+      const clip =
+        doc.timeline.videoClips.find(
+          (c) => c.layerId === layer.id && selectedClipIds.includes(c.id)
+        ) ??
+        doc.timeline.videoClips.find(
+          (c) =>
+            c.layerId === layer.id &&
+            playheadTick >= c.inTick &&
+            playheadTick < c.outTick
+        ) ??
+        doc.timeline.videoClips.find((c) => c.layerId === layer.id);
+      if (!clip) {
+        return { id: layer.id, mask: layer.mask, transform: layer.transform };
+      }
+      const track = doc.timeline.tracks.find((t) => t.id === clip.trackId);
+      const transform = track
+        ? evaluateSingleVideoClipAtTick(doc, clip, track, layer, playheadTick).transform
+        : resolveClipBaseVideoTransform(doc, clip, layer);
+      return { id: layer.id, mask: layer.mask, transform };
+    });
+    const rotationRad = selectedGroup?.rotation ?? 0;
+    const obb = computeSelectionOBB(entries, rotationRad);
+    if (!obb) return null;
+    const avgScale =
+      entries.reduce((sum, e) => sum + (e.transform.scaleX + e.transform.scaleY) * 0.5, 0) /
+      entries.length;
+    return {
+      obb,
+      avgScale,
+      rotationRad,
+      count: entries.length,
+    };
+  }, [
+    isCollectiveSelection,
+    collectiveMembers,
+    workspaceMode,
+    doc,
+    selectedClipIds,
+    playheadTick,
+    selectedGroup,
+  ]);
+
+  const toggleSelectivePasteOpen = () => {
+    setShowSelectivePaste((prev) => {
+      const next = !prev;
+      if (next && developClipboard) {
+        setSelectedPasteModules([...developClipboard.includedModules]);
+      }
+      return next;
+    });
+  };
+
+  const togglePasteModule = (key: DevelopModuleKey) => {
+    setSelectedPasteModules((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
   const selectedAudioClip = useMemo(() => {
-    if (selectedLayer || selectedClipIds.length === 0) return undefined;
+    if (selectedLayer || isCollectiveSelection || selectedClipIds.length === 0) return undefined;
     return doc.timeline?.audioClips.find((c) => selectedClipIds.includes(c.id));
-  }, [selectedLayer, selectedClipIds, doc.timeline]);
+  }, [selectedLayer, isCollectiveSelection, selectedClipIds, doc.timeline]);
 
   const activeTransform: Transform2D | null = useMemo(() => {
     if (!selectedLayer) return null;
@@ -469,11 +609,257 @@ export const InspectorPanel: React.FC = () => {
     ? tl.videoClips.filter((c) => !c.syncTransformWithPhoto).length
     : 0;
 
+  const renderSelectivePastePanel = (targetDesc: string) => {
+    if (!showSelectivePaste || !developClipboard) return null;
+    return (
+      <div className="develop-paste-popover" role="region" aria-label="Choose Develop Modules to Paste">
+        <div className="develop-paste-popover-head">
+          <span className="develop-paste-source" title={`Copied from ${developClipboard.sourceLabel}`}>
+            From: <strong>{developClipboard.sourceLabel}</strong>
+          </span>
+          <button
+            type="button"
+            className="icon-toggle"
+            aria-label="Clear Develop Clipboard"
+            title="Clear Develop Clipboard"
+            onClick={() => {
+              clearDevelopClipboard();
+              setShowSelectivePaste(false);
+            }}
+          >
+            <X size={11} />
+          </button>
+        </div>
+        <div className="develop-paste-presets">
+          <button
+            type="button"
+            className="mini-chip"
+            onClick={() => setSelectedPasteModules([...ALL_DEVELOP_MODULES])}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            className="mini-chip"
+            onClick={() => {
+              const modified = getModifiedDevelopModules(developClipboard.settings);
+              setSelectedPasteModules(
+                modified.length > 0 ? modified : [...developClipboard.includedModules]
+              );
+            }}
+          >
+            Modified Only
+          </button>
+        </div>
+        <div className="develop-paste-checklist">
+          {DEVELOP_MODULE_LIST.map((mod) => {
+            const checked = selectedPasteModules.includes(mod.key);
+            const isMod = isDevelopModuleModified(developClipboard.settings, mod.key);
+            return (
+              <label key={mod.key} className="develop-module-check">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => togglePasteModule(mod.key)}
+                />
+                <span>{mod.shortLabel}</span>
+                {isMod && <span className="mod-dot" />}
+              </label>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          style={{ width: '100%', marginTop: 6 }}
+          disabled={selectedPasteModules.length === 0}
+          onClick={() => {
+            const ok = pasteDevelopSettings({ modules: selectedPasteModules });
+            if (ok) setShowSelectivePaste(false);
+          }}
+        >
+          <ClipboardPaste size={12} aria-hidden="true" />
+          <span>
+            Paste {selectedPasteModules.length} Module{selectedPasteModules.length !== 1 ? 's' : ''} to {targetDesc}
+          </span>
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div className="figma-inspector-root">
       {/* STICKY HEADER: Selection Info & Mode Switcher (Never scrolls out of view!) */}
       <div className="inspector-sticky-header">
-        {selectedLayer && activeTransform ? (
+        {isCollectiveSelection && collectiveMetrics ? (
+          <>
+            <div className="inspector-piece-bar">
+              {selectedGroup ? (
+                <>
+                  <Folder size={14} color="#f59e0b" style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <input
+                    className="inspector-piece-name"
+                    value={selectedGroup.name}
+                    aria-label="Selected Group Name"
+                    onChange={(e) => renameGroup(selectedGroup.id, e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label={
+                      isGroupVisibleInMode(selectedGroup, workspaceMode)
+                        ? 'Hide Group'
+                        : 'Show Group'
+                    }
+                    title={
+                      isGroupVisibleInMode(selectedGroup, workspaceMode)
+                        ? 'Hide Group'
+                        : 'Show Group'
+                    }
+                    onClick={() => toggleGroupVisibility(selectedGroup.id)}
+                  >
+                    {isGroupVisibleInMode(selectedGroup, workspaceMode) ? (
+                      <Eye size={13} aria-hidden="true" />
+                    ) : (
+                      <EyeOff size={13} aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label={selectedGroup.locked ? 'Unlock Group' : 'Lock Group'}
+                    title={selectedGroup.locked ? 'Unlock Group' : 'Lock Group'}
+                    onClick={() => toggleGroupLock(selectedGroup.id)}
+                  >
+                    {selectedGroup.locked ? (
+                      <Lock size={13} color="#f59e0b" aria-hidden="true" />
+                    ) : (
+                      <Unlock size={13} aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Ungroup Layers"
+                    title="Ungroup (Cmd/Ctrl+Shift+G)"
+                    onClick={() => ungroupLayers(selectedGroup.id)}
+                  >
+                    <Ungroup size={13} aria-hidden="true" />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <Layers size={14} color="#f59e0b" style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <span className="inspector-multi-title">
+                    {collectiveMetrics.count} Layers Selected
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    title="Group Selected Layers (Cmd/Ctrl+G)"
+                    onClick={() => groupSelectedLayers()}
+                  >
+                    <FolderPlus size={12} aria-hidden="true" />
+                    <span>Group</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Rotate Group 90 degrees counter-clockwise"
+                title="Rotate 90° CCW"
+                onClick={() => rotateSelectedLayers90('ccw')}
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Rotate Group 90 degrees clockwise"
+                title="Rotate 90° CW"
+                onClick={() => rotateSelectedLayers90('cw')}
+              >
+                <RotateCw size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Flip Group Horizontal"
+                title="Flip Horizontal"
+                onClick={() => flipSelectedLayers('x')}
+              >
+                <FlipHorizontal2 size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-toggle"
+                aria-label="Flip Group Vertical"
+                title="Flip Vertical"
+                onClick={() => flipSelectedLayers('y')}
+              >
+                <FlipVertical2 size={14} aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Collective Transform Metrics Grid */}
+            <div className="figma-metrics-grid">
+              <label
+                className="metric-box"
+                title={workspaceMode === 'video' ? 'Group Video Center X' : 'Group Center X'}
+              >
+                <span className="metric-tag">X</span>
+                <input
+                  type="number"
+                  aria-label="Group Center X Position"
+                  value={Math.round(collectiveMetrics.obb.center[0])}
+                  onChange={(e) => setSelectionCenter('x', Number(e.target.value) || 0)}
+                />
+              </label>
+              <label
+                className="metric-box"
+                title={workspaceMode === 'video' ? 'Group Video Center Y' : 'Group Center Y'}
+              >
+                <span className="metric-tag">Y</span>
+                <input
+                  type="number"
+                  aria-label="Group Center Y Position"
+                  value={Math.round(collectiveMetrics.obb.center[1])}
+                  onChange={(e) => setSelectionCenter('y', Number(e.target.value) || 0)}
+                />
+              </label>
+              <label className="metric-box" title="Collective Uniform Scale (%)">
+                <span className="metric-tag">S</span>
+                <input
+                  type="number"
+                  aria-label="Collective Scale Percentage"
+                  min={5}
+                  max={1000}
+                  value={Math.round(collectiveMetrics.avgScale * 100)}
+                  onChange={(e) => {
+                    const s = Math.max(0.05, (Number(e.target.value) || 100) / 100);
+                    setSelectionUniformScale(s);
+                  }}
+                />
+              </label>
+              <label className="metric-box" title="Group Rotation Angle (degrees)">
+                <span className="metric-tag">∠</span>
+                <input
+                  type="number"
+                  aria-label="Group Rotation Angle in Degrees"
+                  step={0.5}
+                  value={
+                    Math.round(((collectiveMetrics.rotationRad * 180) / Math.PI) * 10) / 10
+                  }
+                  onChange={(e) => {
+                    const rad = ((Number(e.target.value) || 0) * Math.PI) / 180;
+                    setSelectionRotationRad(rad);
+                  }}
+                />
+              </label>
+            </div>
+          </>
+        ) : selectedLayer && activeTransform ? (
           <>
             <div className="inspector-piece-bar">
               <input
@@ -885,7 +1271,235 @@ export const InspectorPanel: React.FC = () => {
               </div>
             )}
 
-          {selectedLayer ? (
+          {isCollectiveSelection && collectiveMetrics ? (
+            <>
+              <div className="figma-section group-inspector-card" role="region" aria-label="Group Size and Frame Alignment">
+                <div className="figma-section-title-row">
+                  <span>{selectedGroup ? 'Group Transform & Align' : 'Selection Transform & Align'}</span>
+                  <span className="inspector-mode-pill">
+                    {workspaceMode === 'video' ? 'Video Frame' : 'Artboard'}
+                  </span>
+                </div>
+
+                {/* Collective Bounding Box W x H with Aspect Lock */}
+                <div className="size-dim-row">
+                  <label className="metric-box" title="Collective Width (px)">
+                    <span className="metric-tag">W</span>
+                    <input
+                      type="number"
+                      aria-label="Collective Width in Pixels"
+                      min={4}
+                      max={16384}
+                      value={Math.max(1, Math.round(collectiveMetrics.obb.width))}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (val >= 4) {
+                          setSelectionTargetDimension('width', val, lockSizeAspect);
+                        }
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className={`icon-toggle ${lockSizeAspect ? 'active' : ''}`}
+                    aria-label={
+                      lockSizeAspect
+                        ? 'Unlock Width/Height Aspect Ratio'
+                        : 'Lock Width/Height Aspect Ratio'
+                    }
+                    aria-pressed={lockSizeAspect}
+                    title={lockSizeAspect ? 'Aspect Ratio Locked' : 'Aspect Ratio Unlocked'}
+                    onClick={() => setLockSizeAspect((v) => !v)}
+                  >
+                    {lockSizeAspect ? (
+                      <Link2 size={13} aria-hidden="true" />
+                    ) : (
+                      <Unlink2 size={13} aria-hidden="true" />
+                    )}
+                  </button>
+                  <label className="metric-box" title="Collective Height (px)">
+                    <span className="metric-tag">H</span>
+                    <input
+                      type="number"
+                      aria-label="Collective Height in Pixels"
+                      min={4}
+                      max={16384}
+                      value={Math.max(1, Math.round(collectiveMetrics.obb.height))}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (val >= 4) {
+                          setSelectionTargetDimension('height', val, lockSizeAspect);
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+
+                {/* 6-Button Align to Frame */}
+                <div
+                  className="align-action-bar"
+                  role="group"
+                  aria-label="Align group to frame"
+                >
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Align Left"
+                    title="Align Left Edge"
+                    onClick={() => alignSelectedLayersToFrame('left')}
+                  >
+                    <AlignStartVertical size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Align Center Horizontally"
+                    title="Center Horizontally"
+                    onClick={() => alignSelectedLayersToFrame('center-h')}
+                  >
+                    <AlignCenterVertical size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Align Right"
+                    title="Align Right Edge"
+                    onClick={() => alignSelectedLayersToFrame('right')}
+                  >
+                    <AlignEndVertical size={13} aria-hidden="true" />
+                  </button>
+                  <span className="hud-sep" />
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Align Top"
+                    title="Align Top Edge"
+                    onClick={() => alignSelectedLayersToFrame('top')}
+                  >
+                    <AlignStartHorizontal size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Align Center Vertically"
+                    title="Center Vertically"
+                    onClick={() => alignSelectedLayersToFrame('center-v')}
+                  >
+                    <AlignCenterHorizontal size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-toggle"
+                    aria-label="Align Bottom"
+                    title="Align Bottom Edge"
+                    onClick={() => alignSelectedLayersToFrame('bottom')}
+                  >
+                    <AlignEndHorizontal size={13} aria-hidden="true" />
+                  </button>
+                </div>
+
+                {/* Fit / Fill / 100% / Reset Transform */}
+                <div
+                  className="fit-action-grid"
+                  role="group"
+                  aria-label="Fit and scale presets"
+                >
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Fit group inside active frame"
+                    onClick={() => fitSelectedLayersToFrame('fit')}
+                  >
+                    <Minimize2 size={11} aria-hidden="true" />
+                    <span>Fit</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Fill active frame edge-to-edge"
+                    onClick={() => fitSelectedLayersToFrame('fill')}
+                  >
+                    <Maximize2 size={11} aria-hidden="true" />
+                    <span>Fill</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Scale group to 100% average scale"
+                    onClick={() => fitSelectedLayersToFrame('actual-size')}
+                  >
+                    <span>100%</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Center and reset group rotation & scale"
+                    onClick={() => fitSelectedLayersToFrame('reset')}
+                  >
+                    <RotateCcw size={11} aria-hidden="true" />
+                    <span>Reset</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Batch Paste Develop Settings to Entire Group / Selection */}
+              <div className="figma-section" role="region" aria-label="Paste Develop Settings to Group">
+                <div className="figma-section-title-row">
+                  <span>Develop Settings</span>
+                  {developClipboard && (
+                    <span className="mini-chip active" title={`Copied from ${developClipboard.sourceLabel}`}>
+                      Copied
+                    </span>
+                  )}
+                </div>
+
+                {developClipboard ? (
+                  <>
+                    <div className="develop-copy-paste-bar" style={{ marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        style={{ flex: 1 }}
+                        title={`Paste Develop from "${developClipboard.sourceLabel}" onto all ${collectiveMetrics.count} layers (Cmd/Ctrl+Shift+V)`}
+                        onClick={() => pasteDevelopSettings()}
+                      >
+                        <ClipboardPaste size={12} aria-hidden="true" />
+                        <span>
+                          Paste to {selectedGroup ? 'Group' : `${collectiveMetrics.count} Layers`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${showSelectivePaste ? 'btn-primary' : ''}`}
+                        title="Choose specific Develop modules to paste"
+                        onClick={toggleSelectivePasteOpen}
+                      >
+                        <span>Choose…</span>
+                      </button>
+                    </div>
+                    {renderSelectivePastePanel(
+                      selectedGroup ? `"${selectedGroup.name}"` : `${collectiveMetrics.count} layers`
+                    )}
+                  </>
+                ) : (
+                  <p className="figma-helper-text" style={{ margin: '4px 0 0' }}>
+                    Copy Develop settings from any layer or mask (<kbd className="shortcut-kbd">⌘⇧C</kbd>), then select a group to paste them onto every piece at once.
+                  </p>
+                )}
+              </div>
+
+              <div className="figma-section">
+                <div className="figma-section-title-row">
+                  <span>{selectedGroup ? `Group Members (${collectiveMetrics.count})` : `Selection (${collectiveMetrics.count})`}</span>
+                </div>
+                <p className="figma-helper-text" style={{ margin: 0 }}>
+                  {selectedGroup
+                    ? 'Double-click any piece on the canvas (or Cmd/Ctrl+Click, or click a child in Layers) to edit its individual Craft, Develop, Masks, or Motion.'
+                    : 'Press Cmd/Ctrl+G to combine these layers into a collapsible Photoshop-style group folder.'}
+                </p>
+              </div>
+            </>
+          ) : selectedLayer ? (
             <>
               {/* TAB 1: CRAFT, TRANSFORM, CROP & EDGE */}
               {inspectorTab === 'craft' && (
@@ -1268,11 +1882,36 @@ export const InspectorPanel: React.FC = () => {
                     }`}
                   >
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: 11.5, fontWeight: 700 }}>
-                        {activeAdjustmentMask
-                          ? `Mask: ${activeAdjustmentMask.name}`
-                          : 'Target: Whole Scrap'}
-                      </div>
+                      {(selectedLayer.adjustmentMasks?.length ?? 0) > 0 ? (
+                        <select
+                          className="develop-target-select"
+                          aria-label="Develop Target Scope"
+                          value={activeAdjustmentMask ? activeAdjustmentMask.id : '__global__'}
+                          onChange={(e) => {
+                            if (e.target.value === '__global__') {
+                              setActiveMaskTarget({ kind: 'global' });
+                            } else {
+                              setActiveMaskTarget({
+                                kind: 'adjustment-mask',
+                                id: e.target.value,
+                              });
+                            }
+                          }}
+                        >
+                          <option value="__global__">Target: Whole Scrap</option>
+                          {(selectedLayer.adjustmentMasks ?? []).map((am) => (
+                            <option key={am.id} value={am.id}>
+                              Mask: {am.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div style={{ fontSize: 11.5, fontWeight: 700 }}>
+                          {activeAdjustmentMask
+                            ? `Mask: ${activeAdjustmentMask.name}`
+                            : 'Target: Whole Scrap'}
+                        </div>
+                      )}
                       <div style={{ fontSize: 10.5, opacity: 0.78 }}>
                         {activeAdjustmentMask
                           ? 'Selective edits inside brushed mask'
@@ -1364,12 +2003,67 @@ export const InspectorPanel: React.FC = () => {
                     </button>
                   </div>
 
+                  {/* Copy & Paste Develop Settings across Layers, Masks & Groups */}
+                  <div
+                    className="develop-copy-paste-bar"
+                    role="toolbar"
+                    aria-label="Copy and Paste Develop Settings"
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title={
+                        activeAdjustmentMask
+                          ? `Copy Develop settings from mask "${activeAdjustmentMask.name}" (Cmd/Ctrl+Shift+C)`
+                          : `Copy Develop settings from "${selectedLayer.name}" (Cmd/Ctrl+Shift+C)`
+                      }
+                      onClick={() => copyDevelopSettings()}
+                    >
+                      <Copy size={12} aria-hidden="true" />
+                      <span>Copy</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${developClipboard ? 'btn-paste-ready' : ''}`}
+                      disabled={!developClipboard}
+                      title={
+                        developClipboard
+                          ? `Paste Develop from "${developClipboard.sourceLabel}" onto ${
+                              activeAdjustmentMask
+                                ? `mask "${activeAdjustmentMask.name}"`
+                                : `"${selectedLayer.name}"`
+                            } (Cmd/Ctrl+Shift+V)`
+                          : 'Copy Develop settings from any layer or mask first (Cmd/Ctrl+Shift+C)'
+                      }
+                      onClick={() => pasteDevelopSettings()}
+                    >
+                      <ClipboardPaste size={12} aria-hidden="true" />
+                      <span>Paste</span>
+                    </button>
+                    {developClipboard && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${showSelectivePaste ? 'btn-primary' : ''}`}
+                        title="Choose which Develop modules to paste"
+                        onClick={toggleSelectivePasteOpen}
+                      >
+                        <span>Choose…</span>
+                      </button>
+                    )}
+                  </div>
+                  {renderSelectivePastePanel(
+                    activeAdjustmentMask
+                      ? `mask "${activeAdjustmentMask.name}"`
+                      : `"${selectedLayer.name}"`
+                  )}
+
                   {/* 1. Basic Tone & WB */}
                   <CollapsibleCard
                     title="Basic Tone & WB"
                     isOpen={openSections.tone}
                     isModified={isToneModified}
                     onToggle={() => toggleSection('tone')}
+                    onCopy={() => copyDevelopSettings({ modules: ['tone'] })}
                     onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
@@ -1464,6 +2158,7 @@ export const InspectorPanel: React.FC = () => {
                     isOpen={openSections.curves}
                     isModified={isCurvesModified}
                     onToggle={() => toggleSection('curves')}
+                    onCopy={() => copyDevelopSettings({ modules: ['curves'] })}
                     onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
@@ -1493,6 +2188,7 @@ export const InspectorPanel: React.FC = () => {
                     isOpen={openSections.hsl}
                     isModified={isHslModified}
                     onToggle={() => toggleSection('hsl')}
+                    onCopy={() => copyDevelopSettings({ modules: ['hsl'] })}
                     onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
@@ -1521,6 +2217,7 @@ export const InspectorPanel: React.FC = () => {
                     isOpen={openSections.grading}
                     isModified={isGradingModified}
                     onToggle={() => toggleSection('grading')}
+                    onCopy={() => copyDevelopSettings({ modules: ['grading'] })}
                     onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
@@ -1552,6 +2249,7 @@ export const InspectorPanel: React.FC = () => {
                     isOpen={openSections.details}
                     isModified={isDetailsModified}
                     onToggle={() => toggleSection('details')}
+                    onCopy={() => copyDevelopSettings({ modules: ['details'] })}
                     onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
@@ -1615,6 +2313,7 @@ export const InspectorPanel: React.FC = () => {
                     isOpen={openSections.grain}
                     isModified={isGrainModified}
                     onToggle={() => toggleSection('grain')}
+                    onCopy={() => copyDevelopSettings({ modules: ['grain'] })}
                     onReset={() =>
                       updateActiveDevelop(
                         selectedLayer.id,
