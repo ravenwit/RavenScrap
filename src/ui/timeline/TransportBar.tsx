@@ -182,7 +182,7 @@ export const TransportBar: React.FC = () => {
         <button
           type="button"
           className="btn btn-sm"
-          title="Ripple Delete Selected Clip (Shift+Backspace)"
+          title="Ripple Delete Selected Clip (Shift+Backspace · keeps layer in Craft Layers)"
           disabled={selectedClipIds.length === 0}
           onClick={rippleDeleteSelectedClip}
         >

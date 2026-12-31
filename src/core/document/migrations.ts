@@ -108,8 +108,30 @@ export function createDefaultTimelineDocument(
 }
 
 /**
- * Ensures every FragmentLayer in `doc.layers` has a corresponding VideoClip on a valid video track,
- * removes orphaned VideoClips whose layer was deleted, and guarantees at least V1 + A1 exist.
+ * Returns a deduplicated list of layer IDs that still exist in `doc.layers` and are not
+ * currently referenced by any `VideoClip` on the timeline.
+ */
+export function normalizeUnplacedLayerIds(
+  layerIds: ReadonlySet<string>,
+  placedLayerIds: ReadonlySet<string>,
+  raw: readonly string[] | undefined
+): string[] {
+  if (!raw || raw.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of raw) {
+    if (!layerIds.has(id) || placedLayerIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/**
+ * Ensures every newly added or unmigrated FragmentLayer in `doc.layers` has a corresponding
+ * VideoClip on a valid video track (while respecting `timeline.unplacedLayerIds` for layers
+ * explicitly removed from the timeline), removes orphaned VideoClips whose layer was deleted,
+ * and guarantees at least V1 + A1 exist.
  */
 export function syncTimelineWithLayers(doc: ProjectDocument): ProjectDocument {
   const existingTimeline = doc.timeline;
@@ -164,16 +186,22 @@ export function syncTimelineWithLayers(doc: ProjectDocument): ProjectDocument {
     );
 
   const clipLayerIds = new Set(videoClips.map((c) => c.layerId));
+  const unplacedList = normalizeUnplacedLayerIds(
+    layerIds,
+    clipLayerIds,
+    existingTimeline.unplacedLayerIds
+  );
+  const unplacedSet = new Set(unplacedList);
   let durationTicks = Math.max(TICKS_PER_SECOND, Math.round(existingTimeline.durationTicks));
 
-  // Auto-stack any new layers that don't yet have a VideoClip onto separate video tracks
+  // Auto-stack any new layers that don't yet have a VideoClip (and were not explicitly unplaced)
   for (const layer of doc.layers) {
-    if (clipLayerIds.has(layer.id)) continue;
+    if (clipLayerIds.has(layer.id) || unplacedSet.has(layer.id)) continue;
 
     const existingVideoTracks = tracks.filter((t) => t.kind === 'video');
     // Pick the first empty video track if available, otherwise allocate V(n+1)
     let targetTrack = existingVideoTracks.find(
-      (t) => !videoClips.some((c) => c.trackId === t.id)
+      (t) => !t.locked && !videoClips.some((c) => c.trackId === t.id)
     );
     if (!targetTrack) {
       const nextNum = existingVideoTracks.length + 1;
@@ -246,6 +274,8 @@ export function syncTimelineWithLayers(doc: ProjectDocument): ProjectDocument {
     ? toEvenDimension(doc.canvas.height)
     : toEvenDimension(existingTimeline.height);
 
+  const nextUnplaced = normalizeUnplacedLayerIds(layerIds, clipLayerIds, unplacedList);
+
   return {
     ...doc,
     schemaVersion: 2,
@@ -261,6 +291,7 @@ export function syncTimelineWithLayers(doc: ProjectDocument): ProjectDocument {
       videoClips,
       audioClips,
       markers: existingTimeline.markers ?? [],
+      unplacedLayerIds: nextUnplaced.length > 0 ? nextUnplaced : undefined,
     },
   };
 }

@@ -58,8 +58,10 @@ import {
   createAddMarkerCommand,
   createAddTrackCommand,
   createApplyMotionPresetCommand,
+  createDeleteClipsCommand,
   createEditKeyframeCommand,
   createMoveClipCommand,
+  createPlaceLayerOnTimelineCommand,
   createPushClipToPhotoCommand,
   createRazorSplitCommand,
   createRemoveMarkerCommand,
@@ -129,7 +131,10 @@ import {
   ticksPerFrame,
   toEvenDimension,
 } from '@core/timeline/timebase';
-import { reconcileClipsAfterLayerSplit } from '@core/timeline/trackOps';
+import {
+  reconcileClipsAfterLayerSplit,
+  type PlaceLayerOnTimelineOptions,
+} from '@core/timeline/trackOps';
 import {
   hitTestGradientGizmo,
   renderGradientOnMask,
@@ -671,6 +676,7 @@ export interface EditorStoreState {
   selectedClipIds: string[];
   selectedKeyframe: SelectedKeyframeRef | null;
   expandedTrackIds: string[];
+  draggingLayerId: string | null;
   storageQuota: StorageQuotaInfo | null;
   missingMediaAssetIds: string[];
   videoRenderTick: number;
@@ -702,6 +708,7 @@ export interface EditorStoreState {
   selectClips: (clipIds: string[]) => void;
   setSelectedKeyframe: (ref: SelectedKeyframeRef | null) => void;
   toggleTrackExpanded: (trackId: string) => void;
+  setDraggingLayerId: (layerId: string | null) => void;
 
   importMediaFiles: (files: File[] | Blob[], names?: string[]) => Promise<void>;
   relinkMediaFiles: (files: File[]) => Promise<void>;
@@ -747,7 +754,12 @@ export interface EditorStoreState {
     coalesceKey?: string
   ) => void;
   razorSplitAtPlayhead: () => void;
+  deleteSelectedClips: () => void;
   rippleDeleteSelectedClip: () => void;
+  placeLayerOnTimeline: (
+    layerId: string,
+    options?: PlaceLayerOnTimelineOptions
+  ) => string | null;
   unlinkSelectedClip: () => void;
 
   updateVideoClip: (
@@ -1148,6 +1160,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   selectedClipIds: [],
   selectedKeyframe: null,
   expandedTrackIds: [],
+  draggingLayerId: null,
   storageQuota: null,
   missingMediaAssetIds: [],
   videoRenderTick: 0,
@@ -1477,7 +1490,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       : [];
     set((s) => ({
       selectedLayerIds: ids,
-      selectedClipIds: matchingClipIds.length > 0 ? matchingClipIds : ids.length === 0 ? [] : s.selectedClipIds,
+      selectedClipIds: matchingClipIds,
+      selectedKeyframe:
+        s.selectedKeyframe && matchingClipIds.includes(s.selectedKeyframe.clipId)
+          ? s.selectedKeyframe
+          : null,
       activeMaskTarget:
         prevPrimary === nextPrimary ? s.activeMaskTarget : { kind: 'global' },
       activeGradientSession:
@@ -1505,6 +1522,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       history: result.history,
       selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
       selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
+      selectedKeyframe:
+        s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
+          ? s.selectedKeyframe
+          : null,
     }));
 
     scheduleAutoSave(
@@ -1531,6 +1552,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       brushRenderTick: s.brushRenderTick + 1,
       selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
       selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
+      selectedKeyframe:
+        s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
+          ? s.selectedKeyframe
+          : null,
     }));
     scheduleAutoSave(
       () => get().document,
@@ -1546,10 +1571,20 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const activeIds = new Set(res.doc.layers.map((l) => l.id));
     fragmentCache.pruneRemovedLayers(activeIds);
     videoEdgeCache.pruneRemovedLayers(activeIds);
+    const validClipIds = new Set<string>([
+      ...(res.doc.timeline?.videoClips.map((c) => c.id) ?? []),
+      ...(res.doc.timeline?.audioClips.map((a) => a.id) ?? []),
+    ]);
     set((s) => ({
       document: res.doc,
       history: res.history,
       brushRenderTick: s.brushRenderTick + 1,
+      selectedLayerIds: s.selectedLayerIds.filter((id) => activeIds.has(id)),
+      selectedClipIds: s.selectedClipIds.filter((id) => validClipIds.has(id)),
+      selectedKeyframe:
+        s.selectedKeyframe && validClipIds.has(s.selectedKeyframe.clipId)
+          ? s.selectedKeyframe
+          : null,
     }));
     scheduleAutoSave(
       () => get().document,
@@ -3860,7 +3895,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     if (selectedLayerIds.length === 0) return;
     const targetId = selectedLayerIds[selectedLayerIds.length - 1];
     const newId = `layer_dup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const rawAfter = createDuplicateLayerCommand(doc, targetId, newId).execute(doc);
+    let rawAfter = createDuplicateLayerCommand(doc, targetId, newId).execute(doc);
+    if (rawAfter.timeline?.unplacedLayerIds?.includes(targetId)) {
+      rawAfter = {
+        ...rawAfter,
+        timeline: {
+          ...rawAfter.timeline,
+          unplacedLayerIds: [...rawAfter.timeline.unplacedLayerIds, newId],
+        },
+      };
+    }
     const synced = syncTimelineWithLayers(rawAfter);
     get().dispatchCommand(
       createDocumentPatchCommand({
@@ -4902,6 +4946,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }));
   },
 
+  setDraggingLayerId(layerId) {
+    set({ draggingLayerId: layerId });
+  },
+
   async importMediaFiles(files, names) {
     if (files.length === 0) return;
 
@@ -5239,7 +5287,40 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   removeTimelineTrack(trackId) {
-    get().dispatchCommand(createRemoveTrackCommand(get().document, trackId));
+    const doc = get().document;
+    const tl = doc.timeline;
+    if (!tl) return;
+    const target = tl.tracks.find((t) => t.id === trackId);
+    if (!target) return;
+    if (target.locked) {
+      get().pushToast(`Unlock track ${target.name} before deleting it`, 'warning');
+      return;
+    }
+    const sameKindCount = tl.tracks.filter((t) => t.kind === target.kind).length;
+    if (sameKindCount <= 1) return;
+
+    const removedLayerCount =
+      target.kind === 'video'
+        ? new Set(
+            tl.videoClips.filter((c) => c.trackId === trackId).map((c) => c.layerId)
+          ).size
+        : 0;
+
+    get().dispatchCommand(createRemoveTrackCommand(doc, trackId));
+    set((s) => ({
+      expandedTrackIds: s.expandedTrackIds.filter((id) => id !== trackId),
+    }));
+
+    if (removedLayerCount > 0) {
+      get().pushToast(
+        `Removed track ${target.name} (${removedLayerCount} ${
+          removedLayerCount === 1 ? 'layer' : 'layers'
+        } kept in Craft Layers)`,
+        'info'
+      );
+    } else {
+      get().pushToast(`Removed track ${target.name}`, 'info');
+    }
   },
 
   updateTimelineTrack(trackId, patch) {
@@ -5288,15 +5369,99 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     get().pushToast('Split clip at playhead', 'success');
   },
 
+  deleteSelectedClips() {
+    const { document: doc, selectedClipIds } = get();
+    const tl = doc.timeline;
+    if (!tl || selectedClipIds.length === 0) return;
+
+    const lockedTrackIds = new Set(tl.tracks.filter((t) => t.locked).map((t) => t.id));
+    const selSet = new Set(selectedClipIds);
+    const removableVideo = tl.videoClips.filter(
+      (c) =>
+        !lockedTrackIds.has(c.trackId) &&
+        (selSet.has(c.id) || (c.linkedAudioClipId ? selSet.has(c.linkedAudioClipId) : false))
+    );
+    const removableAudio = tl.audioClips.filter(
+      (a) =>
+        !lockedTrackIds.has(a.trackId) &&
+        (selSet.has(a.id) || (a.linkedVideoClipId ? selSet.has(a.linkedVideoClipId) : false))
+    );
+
+    if (removableVideo.length === 0 && removableAudio.length === 0) {
+      get().pushToast('Track is locked — unlock it to remove clips', 'warning');
+      return;
+    }
+
+    get().dispatchCommand(createDeleteClipsCommand(doc, selectedClipIds, true));
+    set({ selectedClipIds: [], selectedLayerIds: [], selectedKeyframe: null });
+    get().pushToast(
+      removableVideo.length > 0
+        ? 'Removed clip from timeline (layer kept in Craft Layers)'
+        : 'Removed audio clip from timeline',
+      'info'
+    );
+  },
+
   rippleDeleteSelectedClip() {
     const { document: doc, selectedClipIds } = get();
     if (selectedClipIds.length === 0) {
       get().pushToast('Select a timeline clip to Ripple Delete', 'info');
       return;
     }
-    get().dispatchCommand(createRippleDeleteClipCommand(doc, selectedClipIds[0]));
-    set({ selectedClipIds: [], selectedKeyframe: null });
-    get().pushToast('Ripple deleted clip', 'info');
+    const tl = doc.timeline;
+    const targetId = selectedClipIds[0];
+    const vClip = tl?.videoClips.find((c) => c.id === targetId);
+    const aClip = tl?.audioClips.find((a) => a.id === targetId);
+    const targetTrack = tl?.tracks.find(
+      (t) => t.id === (vClip?.trackId ?? aClip?.trackId)
+    );
+    if (targetTrack?.locked) {
+      get().pushToast(`Unlock track ${targetTrack.name} before ripple deleting`, 'warning');
+      return;
+    }
+
+    const hadVideoClip = Boolean(vClip || aClip?.linkedVideoClipId);
+    get().dispatchCommand(createRippleDeleteClipCommand(doc, targetId));
+    set({ selectedClipIds: [], selectedLayerIds: [], selectedKeyframe: null });
+    get().pushToast(
+      hadVideoClip
+        ? 'Ripple deleted clip (layer kept in Craft Layers)'
+        : 'Ripple deleted clip',
+      'info'
+    );
+  },
+
+  placeLayerOnTimeline(layerId, options) {
+    const { document: doc, assets, workspaceMode, playheadTick } = get();
+    const layer = doc.layers.find((l) => l.id === layerId);
+    if (!layer) return null;
+
+    const runtime = assets.get(layer.assetId);
+    const resolvedInTick =
+      options?.inTick !== undefined
+        ? options.inTick
+        : workspaceMode === 'video'
+          ? playheadTick
+          : 0;
+    const includeLinkedAudio =
+      options?.includeLinkedAudio ??
+      Boolean(
+        layer.mediaKind === 'video' &&
+          doc.assets[layer.assetId]?.hasAudio &&
+          runtime?.audioBuffer
+      );
+
+    const res = createPlaceLayerOnTimelineCommand(doc, layerId, {
+      ...options,
+      inTick: resolvedInTick,
+      includeLinkedAudio,
+    });
+    if (!res.clipId) return null;
+
+    get().dispatchCommand(res.command);
+    get().selectClips([res.clipId]);
+    get().pushToast(`Added "${layer.name}" to timeline`, 'success');
+    return res.clipId;
   },
 
   unlinkSelectedClip() {

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useEditorStore } from '@ui/store/useEditorStore';
 import {
+  LAYER_DRAG_MIME,
   RULER_HEIGHT,
   TimelineCanvas,
   buildTimelineRowLayout,
@@ -34,7 +35,18 @@ export function isSupportedTimelineDropFile(file: File): boolean {
 }
 
 function hasFileTransfer(e: React.DragEvent<HTMLElement>): boolean {
-  return Array.from(e.dataTransfer.types ?? []).includes('Files');
+  const types = Array.from(e.dataTransfer.types ?? []);
+  return types.includes('Files') && !types.includes(LAYER_DRAG_MIME);
+}
+
+function hasLayerTransfer(
+  e: React.DragEvent<HTMLElement>,
+  draggingLayerId: string | null
+): boolean {
+  return (
+    Array.from(e.dataTransfer.types ?? []).includes(LAYER_DRAG_MIME) ||
+    Boolean(draggingLayerId)
+  );
 }
 
 export const TimelinePanel: React.FC = () => {
@@ -52,6 +64,7 @@ export const TimelinePanel: React.FC = () => {
   const layers = useEditorStore((s) => s.document.layers);
   const tl = useEditorStore((s) => s.document.timeline);
   const expandedTrackIds = useEditorStore((s) => s.expandedTrackIds);
+  const draggingLayerId = useEditorStore((s) => s.draggingLayerId);
   const videoTrackHeight = useEditorStore((s) => s.timelineVideoTrackHeight);
   const audioTrackHeight = useEditorStore((s) => s.timelineAudioTrackHeight);
   const toggleTrackExpanded = useEditorStore((s) => s.toggleTrackExpanded);
@@ -60,6 +73,8 @@ export const TimelinePanel: React.FC = () => {
   const adjustTimelineTrackHeight = useEditorStore((s) => s.adjustTimelineTrackHeight);
   const resetTimelineTrackHeights = useEditorStore((s) => s.resetTimelineTrackHeights);
   const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+  const placeLayerOnTimeline = useEditorStore((s) => s.placeLayerOnTimeline);
+  const setDraggingLayerId = useEditorStore((s) => s.setDraggingLayerId);
 
   const layout = useMemo(
     () =>
@@ -136,6 +151,10 @@ export const TimelinePanel: React.FC = () => {
   };
 
   const handleDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (hasLayerTransfer(e, draggingLayerId)) {
+      e.preventDefault();
+      return;
+    }
     if (!hasFileTransfer(e)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
@@ -143,6 +162,11 @@ export const TimelinePanel: React.FC = () => {
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (hasLayerTransfer(e, draggingLayerId)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      return;
+    }
     if (!hasFileTransfer(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
@@ -162,6 +186,38 @@ export const TimelinePanel: React.FC = () => {
     e.stopPropagation();
     dragDepthRef.current = 0;
     setIsDragOver(false);
+
+    if (hasLayerTransfer(e, draggingLayerId)) {
+      const layerId = e.dataTransfer.getData(LAYER_DRAG_MIME) || draggingLayerId;
+      setDraggingLayerId(null);
+      if (layerId) {
+        let targetTrackId: string | undefined;
+        const headerEl = headersScrollRef.current;
+        if (headerEl) {
+          const rect = headerEl.getBoundingClientRect();
+          if (
+            e.clientX >= rect.left &&
+            e.clientX <= rect.right &&
+            e.clientY >= rect.top &&
+            e.clientY <= rect.bottom
+          ) {
+            const contentY = e.clientY - rect.top + scrollTop;
+            const hit = layout.rows.find(
+              (r) =>
+                r.kind === 'track' &&
+                r.track.kind === 'video' &&
+                !r.track.locked &&
+                contentY >= r.y &&
+                contentY < r.y + r.height
+            );
+            if (hit?.kind === 'track') targetTrackId = hit.track.id;
+          }
+        }
+        placeLayerOnTimeline(layerId, { trackId: targetTrackId });
+      }
+      return;
+    }
+
     const files = Array.from(e.dataTransfer.files).filter(isSupportedTimelineDropFile);
     if (files.length > 0) {
       void importMediaFiles(files);
@@ -342,7 +398,14 @@ export const TimelinePanel: React.FC = () => {
                         <button
                           type="button"
                           className="track-ctrl-btn"
-                          title={`Delete Track ${tr.name}`}
+                          disabled={tr.locked}
+                          title={
+                            tr.locked
+                              ? `Unlock track ${tr.name} before deleting`
+                              : tr.kind === 'video'
+                                ? `Delete Track ${tr.name} (removes clips from timeline; keeps layers in Craft Layers)`
+                                : `Delete Track ${tr.name}`
+                          }
                           onClick={() => removeTimelineTrack(tr.id)}
                         >
                           <Trash2 size={10} />

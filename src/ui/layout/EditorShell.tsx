@@ -309,9 +309,9 @@ export const EditorShell: React.FC = () => {
             state.setSelectedKeyframe(null);
             return;
           }
-          if (state.selectedLayerIds.length === 0 && state.selectedClipIds.length > 0) {
+          if (state.selectedClipIds.length > 0) {
             e.preventDefault();
-            state.rippleDeleteSelectedClip();
+            state.deleteSelectedClips();
             return;
           }
         }

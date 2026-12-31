@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -10,6 +10,7 @@ import {
   ImagePlus,
   Layers,
   Lock,
+  Plus,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import { edgeStyleRegistry } from '@core/registries/registry';
 import { isLayerAnimatedInVideo } from '@core/timeline/evaluator';
 import { getLayerCutoutThumbnail } from '@engine/mask/maskShapeEngine';
 import { useEditorStore } from '@ui/store/useEditorStore';
+import { LAYER_DRAG_MIME } from '@ui/timeline/TimelineCanvas';
 
 export const LayersPanel: React.FC = () => {
   const fileRef = useRef<HTMLInputElement>(null);
@@ -42,6 +44,13 @@ export const LayersPanel: React.FC = () => {
   const reorderLayer = useEditorStore((s) => s.reorderLayer);
   const duplicateSelectedLayer = useEditorStore((s) => s.duplicateSelectedLayer);
   const deleteSelectedLayers = useEditorStore((s) => s.deleteSelectedLayers);
+  const placeLayerOnTimeline = useEditorStore((s) => s.placeLayerOnTimeline);
+  const setDraggingLayerId = useEditorStore((s) => s.setDraggingLayerId);
+
+  const placedLayerIds = useMemo(
+    () => new Set(doc.timeline?.videoClips.map((c) => c.layerId) ?? []),
+    [doc.timeline?.videoClips]
+  );
 
   const displayOrder = layers
     .map((layer, docIndex) => ({ layer, docIndex }))
@@ -117,7 +126,7 @@ export const LayersPanel: React.FC = () => {
           <button
             type="button"
             className="icon-toggle"
-            title="Delete Selected Layer (Backspace)"
+            title="Delete Selected Layer from Project (Photo & Video)"
             disabled={selectedLayerIds.length === 0}
             onClick={deleteSelectedLayers}
           >
@@ -146,6 +155,8 @@ export const LayersPanel: React.FC = () => {
               const hasDevEdits = !isNeutralDevelopSettings(layer.appearance.color);
               const isVideoLayer = layer.mediaKind === 'video';
               const isAnimated = isLayerAnimatedInVideo(doc, layer.id);
+              const isOnTimeline = placedLayerIds.has(layer.id);
+              const isOffTimeline = workspaceMode === 'video' && !isOnTimeline;
               const isVisibleNow =
                 workspaceMode === 'video'
                   ? layer.visibleInVideo !== false
@@ -154,7 +165,25 @@ export const LayersPanel: React.FC = () => {
               return (
                 <div
                   key={layer.id}
-                  className={`layer-item ${isSelected ? 'selected' : ''}`}
+                  className={`layer-item ${isSelected ? 'selected' : ''} ${
+                    isOffTimeline ? 'unplaced' : ''
+                  }`}
+                  draggable={workspaceMode === 'video'}
+                  title={
+                    workspaceMode === 'video'
+                      ? isOffTimeline
+                        ? 'Off Timeline — click + or drag onto Timeline to place'
+                        : 'Drag onto Timeline to place a clip instance'
+                      : undefined
+                  }
+                  onDragStart={(e) => {
+                    if (workspaceMode !== 'video') return;
+                    e.dataTransfer.setData(LAYER_DRAG_MIME, layer.id);
+                    e.dataTransfer.setData('text/plain', layer.name);
+                    e.dataTransfer.effectAllowed = 'copy';
+                    setDraggingLayerId(layer.id);
+                  }}
+                  onDragEnd={() => setDraggingLayerId(null)}
                   onClick={(e) => {
                     if (e.shiftKey || e.metaKey || e.ctrlKey) {
                       if (isSelected) {
@@ -181,7 +210,7 @@ export const LayersPanel: React.FC = () => {
                   <div className="layer-meta">
                     <div
                       className="layer-name"
-                      style={{ opacity: isVisibleNow ? 1 : 0.45 }}
+                      style={{ opacity: isVisibleNow && !isOffTimeline ? 1 : 0.55 }}
                     >
                       {isVideoLayer && (
                         <Film
@@ -193,6 +222,18 @@ export const LayersPanel: React.FC = () => {
                     </div>
                     <div className="layer-sub">
                       <span>{edgeName}</span>
+                      {isOffTimeline && (
+                        <span
+                          className="layer-tag-pill off-timeline"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            placeLayerOnTimeline(layer.id);
+                          }}
+                          title="Not on timeline (kept safely in Photo Studio) — click to add at playhead or drag onto a track"
+                        >
+                          Off Timeline
+                        </span>
+                      )}
                       {isAnimated && (
                         <span
                           className="layer-tag-pill animated"
@@ -240,6 +281,17 @@ export const LayersPanel: React.FC = () => {
                     className="layer-actions"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    {isOffTimeline && (
+                      <button
+                        type="button"
+                        className="icon-toggle add-to-timeline-btn"
+                        aria-label={`Add ${layer.name} to Timeline`}
+                        title="Add to Timeline at Playhead (or drag layer onto any track)"
+                        onClick={() => placeLayerOnTimeline(layer.id)}
+                      >
+                        <Plus size={12} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="icon-toggle"
