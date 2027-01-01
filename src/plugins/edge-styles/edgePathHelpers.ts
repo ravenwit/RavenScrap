@@ -41,29 +41,73 @@ export function tracePolygonOnContext(
   }
 }
 
+function resolveSourceIntrinsicSize(
+  source: CanvasImageSource,
+  fallbackW: number,
+  fallbackH: number
+): { width: number; height: number } {
+  const s = source as unknown as {
+    naturalWidth?: number;
+    naturalHeight?: number;
+    videoWidth?: number;
+    videoHeight?: number;
+    width?: number;
+    height?: number;
+  };
+  const w =
+    (typeof s.naturalWidth === 'number' && s.naturalWidth > 0 ? s.naturalWidth : 0) ||
+    (typeof s.videoWidth === 'number' && s.videoWidth > 0 ? s.videoWidth : 0) ||
+    (typeof s.width === 'number' && s.width > 0 ? s.width : 0) ||
+    fallbackW;
+  const h =
+    (typeof s.naturalHeight === 'number' && s.naturalHeight > 0 ? s.naturalHeight : 0) ||
+    (typeof s.videoHeight === 'number' && s.videoHeight > 0 ? s.videoHeight : 0) ||
+    (typeof s.height === 'number' && s.height > 0 ? s.height : 0) ||
+    fallbackH;
+  return { width: w, height: h };
+}
+
 /**
- * Draws only the overlapping sub-rectangle of `input.source` into `ctx` with exact sub-pixel alignment.
+ * Draws only the overlapping sub-rectangle of `input.source` into `ctx` with exact sub-pixel alignment,
+ * or blits `input.preAlignedRoiSource` `1:1` when developed from a scene-linear `Float16` RAW ROI.
  */
 export function drawAlignedSourceImage(
   ctx: CanvasRenderingContext2D,
   input: EdgeStyleRenderInput
 ): void {
-  const { source, sourceWidth, sourceHeight, offsetX, offsetY, scale } = input;
   const targetW = ctx.canvas.width;
   const targetH = ctx.canvas.height;
+  if (targetW <= 0 || targetH <= 0) return;
 
-  const sx = Math.max(0, Math.floor(offsetX));
-  const sy = Math.max(0, Math.floor(offsetY));
-  const sx2 = Math.min(sourceWidth, Math.ceil(offsetX + targetW / Math.max(1e-6, scale)));
-  const sy2 = Math.min(sourceHeight, Math.ceil(offsetY + targetH / Math.max(1e-6, scale)));
+  if (input.preAlignedRoiSource) {
+    ctx.drawImage(input.preAlignedRoiSource, 0, 0, targetW, targetH);
+    return;
+  }
+
+  const { source, sourceWidth, sourceHeight, offsetX, offsetY, scale } = input;
+  if (sourceWidth <= 0 || sourceHeight <= 0) return;
+
+  const { width: imgW, height: imgH } = resolveSourceIntrinsicSize(
+    source,
+    sourceWidth,
+    sourceHeight
+  );
+  const rx = imgW / sourceWidth;
+  const ry = imgH / sourceHeight;
+  const safeScale = Math.max(1e-6, scale);
+
+  const sx = Math.max(0, Math.floor(offsetX * rx));
+  const sy = Math.max(0, Math.floor(offsetY * ry));
+  const sx2 = Math.min(imgW, Math.ceil((offsetX + targetW / safeScale) * rx));
+  const sy2 = Math.min(imgH, Math.ceil((offsetY + targetH / safeScale) * ry));
   const sw = sx2 - sx;
   const sh = sy2 - sy;
   if (sw <= 0 || sh <= 0) return;
 
-  const dx = (sx - offsetX) * scale;
-  const dy = (sy - offsetY) * scale;
-  const dw = sw * scale;
-  const dh = sh * scale;
+  const dx = (sx / rx - offsetX) * scale;
+  const dy = (sy / ry - offsetY) * scale;
+  const dw = (sw / rx) * scale;
+  const dh = (sh / ry) * scale;
 
   ctx.drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh);
 }

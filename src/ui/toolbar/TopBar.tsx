@@ -20,6 +20,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import {
+  ALL_MEDIA_ACCEPT,
+  PHOTO_VIDEO_ACCEPT,
+} from '@core/media/rawFormats';
+import { getStoredOrRuntimeOriginalBlob } from '@engine/storage/indexedDbStore';
 import { useEditorStore } from '@ui/store/useEditorStore';
 import { createProjectZipArchive } from '@plugins/exporters/exporters';
 
@@ -72,9 +77,13 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const handleSaveProjectZip = async () => {
     try {
-      const zipBlob = await createProjectZipArchive(doc, async (id) => assets.get(id)?.blob, {
-        bundleMode: 'full',
-      });
+      const zipBlob = await createProjectZipArchive(
+        doc,
+        async (id) => getStoredOrRuntimeOriginalBlob(id, doc.assets[id], assets.get(id)),
+        {
+          bundleMode: 'full',
+        }
+      );
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       const slug = (doc.name || 'ravenscrap').toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -175,7 +184,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <input
           ref={mediaInputRef}
           type="file"
-          accept={workspaceMode === 'video' ? 'image/*,video/*,audio/*' : 'image/*,video/*'}
+          accept={workspaceMode === 'video' ? ALL_MEDIA_ACCEPT : PHOTO_VIDEO_ACCEPT}
           multiple
           hidden
           onChange={(e) => {
@@ -201,8 +210,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="btn"
           title={
             workspaceMode === 'video'
-              ? 'Import Photos, Video Clips, or Audio Tracks'
-              : 'Import Photos or Video Clips'
+              ? 'Import Photos, Camera RAW (DNG/CR3/NEF/ARW…), Video Clips, or Audio Tracks'
+              : 'Import Photos, Camera RAW (DNG/CR3/NEF/ARW…), or Video Clips'
           }
           onClick={() => mediaInputRef.current?.click()}
         >

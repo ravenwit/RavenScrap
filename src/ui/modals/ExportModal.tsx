@@ -16,6 +16,7 @@ import {
   type VideoExportProgress,
   type VideoQualityPreset,
 } from '@engine/renderer/videoExporter';
+import { getStoredOrRuntimeOriginalBlob } from '@engine/storage/indexedDbStore';
 import {
   createProjectZipArchive,
   type ArchiveBundleMode,
@@ -198,14 +199,15 @@ export const ExportModal: React.FC = () => {
       if (selectedExporter.id === 'project-zip') {
         blob = await createProjectZipArchive(
           doc,
-          async (id) => assets.get(id)?.blob,
+          async (id) => getStoredOrRuntimeOriginalBlob(id, doc.assets[id], assets.get(id)),
           { bundleMode }
         );
       } else {
         blob = await selectedExporter.exportFile(
           {
             document: doc,
-            getAssetBlob: async (id) => assets.get(id)?.blob,
+            getAssetBlob: async (id) =>
+              getStoredOrRuntimeOriginalBlob(id, doc.assets[id], assets.get(id)),
             renderFullCanvas: renderExportCanvas,
           },
           {

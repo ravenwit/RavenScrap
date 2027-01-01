@@ -27,6 +27,10 @@ import {
 } from 'lucide-react';
 import { getGroupById } from '@core/document/groups';
 import { CROP_ASPECT_PRESETS } from '@core/geometry/crop';
+import {
+  ALL_MEDIA_ACCEPT,
+  isSupportedMediaFile,
+} from '@core/media/rawFormats';
 import { getToolsInGroup, toolRegistry } from '@core/registries/registry';
 import { evaluateVideoFrameAtTick } from '@core/timeline/evaluator';
 import { renderViewportFrame } from '@engine/renderer/compositor';
@@ -392,14 +396,8 @@ export const CanvasWorkspace: React.FC = () => {
       onDrop={(e) => {
         e.preventDefault();
         setIsDragOver(false);
-        const files = Array.from(e.dataTransfer.files).filter(
-          (f) =>
-            f.type.startsWith('image/') ||
-            f.type.startsWith('video/') ||
-            f.type.startsWith('audio/') ||
-            /\.(png|jpe?g|webp|gif|avif|mp4|m4v|mov|webm|mp3|m4a|wav|ogg|aac|flac)$/i.test(
-              f.name
-            )
+        const files = Array.from(e.dataTransfer.files).filter((f) =>
+          isSupportedMediaFile(f, { allowAudio: true })
         );
         if (files.length > 0) {
           void importMediaFiles(files);
@@ -423,7 +421,7 @@ export const CanvasWorkspace: React.FC = () => {
           <input
             ref={relinkInputRef}
             type="file"
-            accept="video/*,audio/*,image/*"
+            accept={ALL_MEDIA_ACCEPT}
             multiple
             hidden
             onChange={(e) => {
@@ -454,8 +452,8 @@ export const CanvasWorkspace: React.FC = () => {
       {isDragOver && (
         <div className="dropzone-overlay">
           {workspaceMode === 'video'
-            ? 'Drop photos, video clips, or audio tracks into the Video Studio'
-            : 'Drop photos or video clips onto the craft table'}
+            ? 'Drop photos, camera RAW files, video clips, or audio tracks into the Video Studio'
+            : 'Drop photos, camera RAW files (DNG/CR3/NEF/ARW…), or video clips onto the craft table'}
         </div>
       )}
 
@@ -463,13 +461,14 @@ export const CanvasWorkspace: React.FC = () => {
         <div className="empty-welcome-card">
           <h2>Welcome to RavenScrap</h2>
           <p>
-            Import your own photos, video clips, or audio tracks (or drop them anywhere
-            on the table) to tear, mask, grade, layer, and animate scraps together.
+            Import your own photos, camera RAW files, video clips, or audio tracks (or drop
+            them anywhere on the table) to tear, mask, grade, layer, and animate scraps
+            together.
           </p>
           <input
             ref={filePickerRef}
             type="file"
-            accept="image/*,video/*,audio/*"
+            accept={ALL_MEDIA_ACCEPT}
             multiple
             hidden
             onChange={(e) => {

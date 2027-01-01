@@ -218,6 +218,13 @@ export interface MediaAssetMeta {
   byteSize?: number;
   /** Persistence mode: local IndexedDB blob or external file relink. */
   storageMode?: 'indexeddb' | 'external-relink';
+  /** True when backed by a camera RAW sensor file / Float16 linear Smart Preview. */
+  isRaw?: boolean;
+  /** Decoded camera make & model (e.g., "Canon EOS R5", "Apple iPhone 15 Pro"). */
+  rawCameraName?: string;
+  /** Full upright sensor crop dimensions prior to 4096px canonical normalization. */
+  rawOriginalWidth?: number;
+  rawOriginalHeight?: number;
 }
 
 /** Backward-compatible alias for MediaAssetMeta. */

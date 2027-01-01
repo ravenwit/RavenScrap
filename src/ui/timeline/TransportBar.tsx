@@ -26,6 +26,7 @@ import {
   TICKS_PER_SECOND,
   type TimelineFps,
 } from '@core/document/types';
+import { ALL_MEDIA_ACCEPT } from '@core/media/rawFormats';
 import {
   ALLOWED_TIMELINE_FPS,
   MAX_SEQUENCE_DURATION_SECONDS,
@@ -148,7 +149,7 @@ export const TransportBar: React.FC = () => {
         <input
           ref={mediaInputRef}
           type="file"
-          accept="image/*,video/*,audio/*"
+          accept={ALL_MEDIA_ACCEPT}
           multiple
           hidden
           onChange={(e) => {
@@ -160,7 +161,7 @@ export const TransportBar: React.FC = () => {
         <button
           type="button"
           className="btn btn-sm"
-          title="Import Video, Audio, or Photo into Timeline"
+          title="Import Video, Audio, Photo, or Camera RAW into Timeline"
           onClick={() => mediaInputRef.current?.click()}
         >
           <Film size={12} />

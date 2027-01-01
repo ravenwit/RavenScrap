@@ -38,7 +38,16 @@ import {
   type EvaluatedTimelineFrame,
   type EvaluatedVideoClip,
 } from '@core/timeline/evaluator';
+import {
+  linearRawCache,
+  type LinearRawCacheInput,
+} from '@engine/media/linearRawCache';
+import { decodeRawLinearExportBuffer } from '@engine/media/rawDecoder';
 import { VideoMediaPool } from '@engine/media/videoDecoderRuntime';
+import {
+  ensureRawAssetLinearLoaded,
+  getStoredOrRuntimeOriginalBlob,
+} from '@engine/storage/indexedDbStore';
 import type { MaskRuntime } from '@engine/storage/maskStorage';
 import {
   FragmentBitmapCache,
@@ -1336,18 +1345,21 @@ export async function renderVideoFrameToCanvas(params: {
   const scaleY = outH / Math.max(1, seqH);
   const exportScale = Math.max(scaleX, scaleY);
 
-  // Seek all active video clip sources deterministically before drawing the frame
+  // Seek all active video clip sources and wake any sleeping RAW Smart Previews deterministically
   const videoSources = new Map<string, CanvasImageSource>();
   for (const ev of evaluated.videoClips) {
-    if (ev.layer.mediaKind !== 'video') continue;
     const asset = assets.get(ev.layer.assetId);
     if (!asset) continue;
-    const src = await videoPool.seekAndGetFrameSource(
-      ev.clip.id,
-      asset,
-      ev.sourceSeconds
-    );
-    videoSources.set(ev.clip.id, src);
+    if (ev.layer.mediaKind === 'video') {
+      const src = await videoPool.seekAndGetFrameSource(
+        ev.clip.id,
+        asset,
+        ev.sourceSeconds
+      );
+      videoSources.set(ev.clip.id, src);
+    } else if (asset.isRaw && asset.hash && !linearRawCache.has(asset.hash)) {
+      await ensureRawAssetLinearLoaded(asset.hash);
+    }
   }
 
   ctx.save();
@@ -1418,6 +1430,185 @@ export async function renderVideoFrameToCanvas(params: {
   ctx.restore();
 }
 
+/**
+ * Composites visible Photo layers in exact bottom-to-top Painter's Z-order while streaming
+ * transient 4K `Float16` RAW export buffers **one unique RAW asset at a time** (`<= 64 MiB` peak,
+ * freed immediately after compositing that asset's layers, falling back to Smart Preview if offline).
+ */
+async function compositePhotoLayersStreaming4kRaw(params: {
+  ctx: CanvasRenderingContext2D;
+  document: ProjectDocument;
+  assets: Map<string, LoadedAssetRuntime>;
+  masks: Map<string, MaskRuntime>;
+  renderScale: number;
+}): Promise<void> {
+  const { ctx, document: doc, assets, masks, renderScale } = params;
+  const visibleLayers = doc.layers.filter(
+    (layer) => isLayerEffectivelyVisible(doc, layer, 'photo') && assets.has(layer.assetId)
+  );
+  if (visibleLayers.length === 0) return;
+
+  // Wake any sleeping RAW Smart Previews (~5ms from IndexedDB) and measure peak needed pixel side per asset
+  const maxRequiredSideByAsset = new Map<string, number>();
+  for (const layer of visibleLayers) {
+    const asset = assets.get(layer.assetId)!;
+    const hash = asset.hash ?? doc.assets[layer.assetId]?.hash;
+    if (asset.isRaw && hash && !linearRawCache.has(hash)) {
+      await ensureRawAssetLinearLoaded(hash);
+    }
+    const desiredScale =
+      Math.max(layer.transform.scaleX, layer.transform.scaleY) * renderScale;
+    const reqSide = Math.min(
+      4096,
+      Math.ceil(Math.max(asset.width, asset.height) * desiredScale)
+    );
+    const prevMax = maxRequiredSideByAsset.get(layer.assetId) ?? 0;
+    if (reqSide > prevMax) {
+      maxRequiredSideByAsset.set(layer.assetId, reqSide);
+    }
+  }
+
+  const scratchCanvas = document.createElement('canvas');
+  const deferredBitmaps = new Map<string, RenderedFragmentBitmap>();
+  const attempted4kAssets = new Set<string>();
+
+  try {
+    for (let i = 0; i < visibleLayers.length; i++) {
+      const layer = visibleLayers[i];
+
+      const deferred = deferredBitmaps.get(layer.id);
+      if (deferred) {
+        deferredBitmaps.delete(layer.id);
+        drawLayerBitmap(ctx, layer, deferred, renderScale);
+        deferred.canvas.width = 0;
+        deferred.canvas.height = 0;
+        continue;
+      }
+
+      const asset = assets.get(layer.assetId)!;
+      const meta = doc.assets[layer.assetId];
+      const hash = asset.hash ?? meta?.hash;
+      const smart = asset.isRaw && hash ? linearRawCache.getIfLoaded(hash) : undefined;
+      const smartMaxSide = smart ? Math.max(smart.width, smart.height) : 0;
+      const maxReqSide = maxRequiredSideByAsset.get(layer.assetId) ?? 0;
+
+      const shouldStream4k =
+        Boolean(asset.isRaw) &&
+        maxReqSide > smartMaxSide * 1.05 &&
+        !attempted4kAssets.has(layer.assetId);
+
+      if (shouldStream4k) {
+        attempted4kAssets.add(layer.assetId);
+        const coldRawBlob = await getStoredOrRuntimeOriginalBlob(
+          layer.assetId,
+          meta,
+          asset
+        );
+
+        if (coldRawBlob) {
+          let transient4k: LinearRawCacheInput | null = null;
+          try {
+            const decoded4k = await decodeRawLinearExportBuffer(
+              coldRawBlob,
+              Math.min(4096, Math.max(1536, maxReqSide))
+            );
+            transient4k = {
+              width: decoded4k.width,
+              height: decoded4k.height,
+              f16Rgb: decoded4k.f16Rgb,
+              toneHint: decoded4k.toneHint,
+              cameraName: decoded4k.cameraName,
+            };
+          } catch {
+            // Fall back cleanly to Smart Preview if cold RAW decode fails
+            transient4k = null;
+          }
+
+          if (transient4k) {
+            try {
+              // 1. Composite current layer + any immediately contiguous layers of the same RAW asset directly!
+              while (i < visibleLayers.length) {
+                const curLayer = visibleLayers[i];
+                const curScale =
+                  Math.max(curLayer.transform.scaleX, curLayer.transform.scaleY) *
+                  renderScale;
+                const rendered = rasterizeFragmentToCanvas(
+                  curLayer,
+                  asset,
+                  masks,
+                  curScale,
+                  4096,
+                  scratchCanvas,
+                  { linearRawOverride: transient4k }
+                );
+                if (rendered) {
+                  drawLayerBitmap(ctx, curLayer, rendered, renderScale);
+                }
+                if (
+                  i + 1 < visibleLayers.length &&
+                  visibleLayers[i + 1].assetId === layer.assetId
+                ) {
+                  i++;
+                } else {
+                  break;
+                }
+              }
+
+              // 2. If any later non-contiguous scraps share this RAW asset, pre-rasterize just their tight crops
+              // so we can free the 64 MiB 4K Float16 buffer immediately before decoding any other RAW asset!
+              for (let k = i + 1; k < visibleLayers.length; k++) {
+                const laterLayer = visibleLayers[k];
+                if (laterLayer.assetId !== layer.assetId) continue;
+                const laterScale =
+                  Math.max(laterLayer.transform.scaleX, laterLayer.transform.scaleY) *
+                  renderScale;
+                const preRendered = rasterizeFragmentToCanvas(
+                  laterLayer,
+                  asset,
+                  masks,
+                  laterScale,
+                  4096,
+                  undefined,
+                  { linearRawOverride: transient4k }
+                );
+                if (preRendered) {
+                  deferredBitmaps.set(laterLayer.id, preRendered);
+                }
+              }
+            } finally {
+              // Immediate release of transient 4K Float16 buffer!
+              transient4k = null;
+            }
+            continue;
+          }
+        }
+      }
+
+      const desiredScale =
+        Math.max(layer.transform.scaleX, layer.transform.scaleY) * renderScale;
+      const rendered = rasterizeFragmentToCanvas(
+        layer,
+        asset,
+        masks,
+        desiredScale,
+        4096,
+        scratchCanvas
+      );
+      if (!rendered) continue;
+
+      drawLayerBitmap(ctx, layer, rendered, renderScale);
+    }
+  } finally {
+    scratchCanvas.width = 0;
+    scratchCanvas.height = 0;
+    for (const bmp of deferredBitmaps.values()) {
+      bmp.canvas.width = 0;
+      bmp.canvas.height = 0;
+    }
+    deferredBitmaps.clear();
+  }
+}
+
 export async function renderFullResolutionExport(params: {
   document: ProjectDocument;
   assets: Map<string, LoadedAssetRuntime>;
@@ -1454,31 +1645,13 @@ export async function renderFullResolutionExport(params: {
     bgPlugin.renderBackground(ctx, cw, ch, doc.canvas.background.params, true);
   }
 
-  const scratchCanvas = document.createElement('canvas');
-  try {
-    for (const layer of doc.layers) {
-      if (!isLayerEffectivelyVisible(doc, layer, 'photo')) continue;
-      const asset = assets.get(layer.assetId);
-      if (!asset) continue;
-
-      const desiredScale =
-        Math.max(layer.transform.scaleX, layer.transform.scaleY) * exportScale;
-      const rendered = rasterizeFragmentToCanvas(
-        layer,
-        asset,
-        masks,
-        desiredScale,
-        4096,
-        scratchCanvas
-      );
-      if (!rendered) continue;
-
-      drawLayerBitmap(ctx, layer, rendered, exportScale);
-    }
-  } finally {
-    scratchCanvas.width = 0;
-    scratchCanvas.height = 0;
-  }
+  await compositePhotoLayersStreaming4kRaw({
+    ctx,
+    document: doc,
+    assets,
+    masks,
+    renderScale: exportScale,
+  });
 
   ctx.restore();
   return exportCanvas;
@@ -1529,31 +1702,13 @@ export async function renderPhotoArtboardSnapshot(params: {
     bgPlugin.renderBackground(ctx, cw, ch, doc.canvas.background.params, true);
   }
 
-  const scratchCanvas = document.createElement('canvas');
-  try {
-    for (const layer of doc.layers) {
-      if (!isLayerEffectivelyVisible(doc, layer, 'photo')) continue;
-      const asset = assets.get(layer.assetId);
-      if (!asset) continue;
-
-      const desiredScale =
-        Math.max(layer.transform.scaleX, layer.transform.scaleY) * snapScale;
-      const rendered = rasterizeFragmentToCanvas(
-        layer,
-        asset,
-        masks,
-        desiredScale,
-        4096,
-        scratchCanvas
-      );
-      if (!rendered) continue;
-
-      drawLayerBitmap(ctx, layer, rendered, snapScale);
-    }
-  } finally {
-    scratchCanvas.width = 0;
-    scratchCanvas.height = 0;
-  }
+  await compositePhotoLayersStreaming4kRaw({
+    ctx,
+    document: doc,
+    assets,
+    masks,
+    renderScale: snapScale,
+  });
 
   ctx.restore();
   return snapshotCanvas;

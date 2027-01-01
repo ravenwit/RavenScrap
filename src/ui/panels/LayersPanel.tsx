@@ -27,6 +27,10 @@ import {
 } from '@core/document/groups';
 import type { FragmentLayer, LayerGroup } from '@core/document/types';
 import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
+import {
+  ALL_MEDIA_ACCEPT,
+  isRawMimeType,
+} from '@core/media/rawFormats';
 import { edgeStyleRegistry } from '@core/registries/registry';
 import { isLayerAnimatedInVideo } from '@core/timeline/evaluator';
 import { getLayerCutoutThumbnail } from '@engine/mask/maskShapeEngine';
@@ -157,6 +161,12 @@ export const LayersPanel: React.FC = () => {
     const { parentGroup, canMoveUp, canMoveDown } = options;
     const isSelected = selectedLayerIds.includes(layer.id);
     const asset = assets.get(layer.assetId);
+    const assetMeta = doc.assets[layer.assetId];
+    const isRawLayer = Boolean(
+      asset?.isRaw || assetMeta?.isRaw || isRawMimeType(assetMeta?.mimeType)
+    );
+    const isRawDeveloping = Boolean(asset?.isRawDeveloping);
+    const rawCamera = asset?.rawCameraName ?? assetMeta?.rawCameraName;
     const thumbSrc = getLayerCutoutThumbnail(layer, asset, masks);
     const edgeName =
       edgeStyleRegistry.get(layer.edgeStyle.styleId)?.name ??
@@ -244,6 +254,23 @@ export const LayersPanel: React.FC = () => {
           </div>
           <div className="layer-sub">
             <span>{edgeName}</span>
+            {isRawLayer && (
+              <span
+                className={`layer-tag-pill ${isRawDeveloping ? 'raw-developing' : 'raw'}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  selectLayers([layer.id]);
+                  setInspectorTab('develop');
+                }}
+                title={
+                  isRawDeveloping
+                    ? `Developing 16-bit Scene-Linear Smart Preview${rawCamera ? ` (${rawCamera})` : ''}…`
+                    : `16-bit Scene-Linear Camera RAW${rawCamera ? ` · ${rawCamera}` : ''} — click to open Develop`
+                }
+              >
+                {isRawDeveloping ? 'RAW · Developing…' : 'RAW'}
+              </span>
+            )}
             {isOffTimeline && (
               <span
                 className="layer-tag-pill off-timeline"
@@ -400,7 +427,7 @@ export const LayersPanel: React.FC = () => {
           <input
             ref={fileRef}
             type="file"
-            accept="image/*,video/*,audio/*"
+            accept={ALL_MEDIA_ACCEPT}
             multiple
             hidden
             onChange={(e) => {
@@ -412,7 +439,7 @@ export const LayersPanel: React.FC = () => {
           <button
             type="button"
             className="icon-toggle"
-            title="Import Photo, Video, or Audio Media"
+            title="Import Photo, Camera RAW, Video, or Audio Media"
             onClick={() => fileRef.current?.click()}
           >
             <ImagePlus size={13} />

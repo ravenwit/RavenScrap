@@ -47,6 +47,11 @@ export interface EdgeStyleRenderInput {
   /** Deterministic seed for reproducible edge fibers/teeth. */
   seed: number;
   params: Record<string, unknown>;
+  /**
+   * Optional pre-aligned, pre-developed tight ROI bitmap (`targetW x targetH`) for scene-linear RAW fragments.
+   * When present, `drawAlignedSourceImage` draws it `1:1` inside the craft clip so paper fibers stay pure white!
+   */
+  preAlignedRoiSource?: CanvasImageSource;
 }
 
 export interface EdgeStylePlugin {

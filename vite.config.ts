@@ -56,9 +56,31 @@ export default defineConfig(({ mode }) => {
           clientsClaim: true,
           skipWaiting: true,
           navigateFallback: 'index.html',
+          runtimeCaching: [
+            {
+              urlPattern: /\.wasm(?:\?.*)?$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'ravenscrap-raw-wasm',
+                expiration: {
+                  maxEntries: 6,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+          ],
         },
       }),
     ],
+    optimizeDeps: {
+      exclude: ['flashraw'],
+    },
+    worker: {
+      format: 'es',
+    },
     resolve: {
       alias: {
         '@core': path.resolve(rootDir, 'src/core'),

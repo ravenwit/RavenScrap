@@ -370,6 +370,18 @@ textarea {
   color: #fcd34d;
 }
 
+.layer-tag-pill.raw {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  letter-spacing: 0.03em;
+}
+
+.layer-tag-pill.raw-developing {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  letter-spacing: 0.02em;
+}
+
 .layer-actions {
   display: flex;
   align-items: center;

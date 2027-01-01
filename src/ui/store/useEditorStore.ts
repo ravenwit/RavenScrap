@@ -193,6 +193,13 @@ import {
   prepareImportedAudio,
 } from '@engine/media/audioEngine';
 import {
+  isAudioMediaFile,
+  isRawImageFile,
+  isVideoMediaFile,
+} from '@core/media/rawFormats';
+import { linearRawCache } from '@engine/media/linearRawCache';
+import { decodeRawLinearSmartPreview } from '@engine/media/rawDecoder';
+import {
   VideoMediaPool,
   prepareImportedVideo,
 } from '@engine/media/videoDecoderRuntime';
@@ -213,11 +220,15 @@ import {
 import {
   cleanUnusedMedia,
   computeBlobHash,
+  ensureRawAssetLinearLoaded,
   getStorageQuotaEstimate,
   hydrateRuntimeAssetFromBlob,
+  hydrateRuntimeFromRawSmartPreview,
   loadLastActiveProjectFromDb,
   persistAssetBlob,
   prepareImportedPhoto,
+  prepareRawStage1Import,
+  prepareRawStage2SmartPreview,
   registerRelinkedBlob,
   saveActiveProjectToDb,
   type StorageQuotaInfo,
@@ -408,6 +419,8 @@ export interface EditorStoreState {
   compareOriginalLayerId: string | null;
   wandFeedback: WandLiveFeedbackOverlay | null;
   brushRenderTick: number;
+  /** True during live Develop slider drags (caps active layer ROI preview at 512px, settling 100ms after idle). */
+  isInteractiveColorPreview: boolean;
 
   camera: ViewportCamera;
   viewportSize: { width: number; height: number };
@@ -924,7 +937,10 @@ export interface EditorStoreState {
   removeTimelineMarker: (markerId: string) => void;
 }
 
+const DEVELOP_DRAG_SETTLE_MS = 100;
+
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let colorDragSettleTimer: ReturnType<typeof setTimeout> | null = null;
 const maskPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let playbackRafId: number | null = null;
 let playbackOriginMs = 0;
@@ -935,6 +951,207 @@ function stopPlaybackRaf(): void {
     cancelAnimationFrame(playbackRafId);
   }
   playbackRafId = null;
+}
+
+function cancelInteractiveColorDragSettle(getState: () => EditorStoreState): void {
+  if (colorDragSettleTimer !== null) {
+    clearTimeout(colorDragSettleTimer);
+    colorDragSettleTimer = null;
+  }
+  getState().fragmentCache.setInteractiveColorDrag(false, null);
+}
+
+function scheduleInteractiveColorDragSettle(
+  layerId: string,
+  getState: () => EditorStoreState,
+  setState: (
+    partial:
+      | Partial<EditorStoreState>
+      | ((s: EditorStoreState) => Partial<EditorStoreState>)
+  ) => void
+): void {
+  getState().fragmentCache.setInteractiveColorDrag(true, layerId);
+  if (!getState().isInteractiveColorPreview) {
+    setState({ isInteractiveColorPreview: true });
+  }
+  if (colorDragSettleTimer !== null) {
+    clearTimeout(colorDragSettleTimer);
+  }
+  colorDragSettleTimer = setTimeout(() => {
+    colorDragSettleTimer = null;
+    getState().fragmentCache.setInteractiveColorDrag(false, null);
+    setState((s) => ({
+      isInteractiveColorPreview: false,
+      brushRenderTick: s.brushRenderTick + 1,
+    }));
+  }, DEVELOP_DRAG_SETTLE_MS);
+}
+
+function wakeSleepingRawLayers(
+  layerIds: readonly string[],
+  getState: () => EditorStoreState,
+  setState: (
+    partial:
+      | Partial<EditorStoreState>
+      | ((s: EditorStoreState) => Partial<EditorStoreState>)
+  ) => void
+): void {
+  if (layerIds.length === 0) return;
+  const state = getState();
+  if (state.isPlaying) return;
+
+  const seenAssets = new Set<string>();
+  // Prioritize primary (last) selected layers up to 4 concurrent Smart Previews (<= 36 MiB < 48 MiB LRU)
+  for (let i = layerIds.length - 1; i >= 0 && seenAssets.size < 4; i--) {
+    const layer = state.document.layers.find((l) => l.id === layerIds[i]);
+    if (!layer || seenAssets.has(layer.assetId)) continue;
+    seenAssets.add(layer.assetId);
+
+    const assetId = layer.assetId;
+    const runtime = state.assets.get(assetId);
+    const meta = state.document.assets[assetId];
+    const hash = runtime?.hash ?? meta?.hash;
+    if (!runtime?.isRaw || runtime.isRawDeveloping || !hash || linearRawCache.has(hash)) {
+      continue;
+    }
+
+    void (async () => {
+      let entry = await ensureRawAssetLinearLoaded(hash);
+      if (!entry && runtime.rawSourceBlob) {
+        try {
+          const decoded = await decodeRawLinearSmartPreview(runtime.rawSourceBlob);
+          entry = linearRawCache.put(hash, {
+            width: decoded.width,
+            height: decoded.height,
+            f16Rgb: decoded.f16Rgb,
+            toneHint: decoded.toneHint,
+            cameraName: decoded.cameraName || undefined,
+          });
+        } catch {
+          entry = null;
+        }
+      }
+      if (!entry || getState().isPlaying) return;
+
+      const cur = getState().assets.get(assetId);
+      if (!cur || cur.hash !== hash) return;
+      setState((s) => {
+        const latest = s.assets.get(assetId);
+        if (!latest || latest.hash !== hash) return {};
+        const nextAssets = new Map(s.assets);
+        nextAssets.set(assetId, {
+          ...latest,
+          rawVersion: (latest.rawVersion ?? 1) + 1,
+        });
+        return {
+          assets: nextAssets,
+          brushRenderTick: s.brushRenderTick + 1,
+        };
+      });
+    })();
+  }
+}
+
+function finalizeRawStage2InBackground(params: {
+  file: Blob;
+  fileName: string;
+  hash: string;
+  assetId: string;
+  getState: () => EditorStoreState;
+  setState: (
+    partial:
+      | Partial<EditorStoreState>
+      | ((s: EditorStoreState) => Partial<EditorStoreState>)
+  ) => void;
+}): void {
+  const { file, fileName, hash, assetId, getState, setState } = params;
+  void (async () => {
+    try {
+      const stage2 = await prepareRawStage2SmartPreview({
+        file,
+        fileName,
+        hash,
+      });
+
+      const curState = getState();
+      const curMeta = curState.document.assets[assetId];
+      if (!curMeta || curMeta.hash !== hash) {
+        if (stage2.runtime.objectUrl && typeof URL !== 'undefined') {
+          URL.revokeObjectURL(stage2.runtime.objectUrl);
+        }
+        return;
+      }
+
+      if (curState.isPlaying) {
+        linearRawCache.sleepAll();
+      }
+
+      setState((s) => {
+        const latestMeta = s.document.assets[assetId];
+        if (!latestMeta || latestMeta.hash !== hash) {
+          if (stage2.runtime.objectUrl && typeof URL !== 'undefined') {
+            URL.revokeObjectURL(stage2.runtime.objectUrl);
+          }
+          return {};
+        }
+
+        const prevRuntime = s.assets.get(assetId);
+        if (
+          prevRuntime?.objectUrl &&
+          prevRuntime.objectUrl !== stage2.runtime.objectUrl &&
+          typeof URL !== 'undefined'
+        ) {
+          URL.revokeObjectURL(prevRuntime.objectUrl);
+        }
+
+        const nextAssets = new Map(s.assets);
+        nextAssets.set(assetId, {
+          ...stage2.runtime,
+          isRawDeveloping: false,
+          rawVersion: (prevRuntime?.rawVersion ?? 0) + 1,
+        });
+
+        return {
+          assets: nextAssets,
+          document: {
+            ...s.document,
+            assets: {
+              ...s.document.assets,
+              [assetId]: {
+                ...stage2.meta,
+                name: latestMeta.name || stage2.meta.name,
+              },
+            },
+          },
+          brushRenderTick: s.brushRenderTick + 1,
+        };
+      });
+
+      scheduleAutoSave(
+        () => getState().document,
+        (st) => setState({ autoSaveStatus: st }),
+        (msg) => getState().pushToast(msg, 'warning')
+      );
+      void getState().refreshStorageQuota();
+    } catch (err) {
+      setState((s) => {
+        const prevRuntime = s.assets.get(assetId);
+        if (!prevRuntime || !prevRuntime.isRawDeveloping) return {};
+        const nextAssets = new Map(s.assets);
+        nextAssets.set(assetId, {
+          ...prevRuntime,
+          isRawDeveloping: false,
+        });
+        return { assets: nextAssets };
+      });
+      getState().pushToast(
+        err instanceof Error
+          ? err.message
+          : 'RAW sensor decode fell back to embedded preview',
+        'warning'
+      );
+    }
+  })();
 }
 
 function scheduleAutoSave(
@@ -1348,6 +1565,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   compareOriginalLayerId: null,
   wandFeedback: null,
   brushRenderTick: 0,
+  isInteractiveColorPreview: false,
 
   camera: { panX: 80, panY: 60, zoom: 0.48 },
   viewportSize: { width: 1000, height: 750 },
@@ -1402,16 +1620,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       if (restored && restored.document) {
         const normDoc = normalizeRestoredDocument(restored.document);
         const maskMap = await hydrateMasksFromLoadedAssets(normDoc, restored.runtimes);
+        const initialSelectedIds =
+          normDoc.layers.length > 0
+            ? [normDoc.layers[normDoc.layers.length - 1].id]
+            : [];
         set({
           document: normDoc,
           assets: restored.runtimes,
           masks: maskMap,
           missingMediaAssetIds: restored.missingAssetIds ?? [],
-          selectedLayerIds:
-            normDoc.layers.length > 0
-              ? [normDoc.layers[normDoc.layers.length - 1].id]
-              : [],
+          selectedLayerIds: initialSelectedIds,
         });
+        wakeSleepingRawLayers(initialSelectedIds, get, set);
         get().fitCanvasToViewport();
         if (normDoc.layers.length > 0) {
           get().pushToast('Restored your last local RavenScrap project', 'info');
@@ -1728,6 +1948,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         prevPrimary === nextPrimary ? s.activeCutoutStampSession : null,
       wandFeedback: null,
     }));
+    wakeSleepingRawLayers(ids, get, set);
   },
 
   selectGroup(groupId) {
@@ -1753,6 +1974,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       activeCutoutStampSession: null,
       wandFeedback: null,
     });
+    wakeSleepingRawLayers(memberIds, get, set);
   },
 
   dispatchCommand(cmd) {
@@ -1877,7 +2099,14 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       const nextAssetsMap = new Map(get().assets);
       const newMetas: ImageAssetMeta[] = [];
       const newLayers: FragmentLayer[] = [];
+      const pendingRawStage2: Array<{
+        file: Blob;
+        fileName: string;
+        hash: string;
+        assetId: string;
+      }> = [];
       let downscaledCount = 0;
+      let rawCount = 0;
 
       const doc = get().document;
       const existingCount = doc.layers.length;
@@ -1886,6 +2115,63 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         const blob = files[i];
         const rawName =
           names?.[i] ?? (blob instanceof File ? blob.name : `Photo ${i + 1}`);
+
+        if (isRawImageFile(blob, rawName)) {
+          rawCount++;
+          const stage1 = await prepareRawStage1Import(blob, rawName);
+
+          if (stage1.hasQuickPreview) {
+            // Stage 1 (<20 ms): Place craft layer immediately via zero-copy embedded preview!
+            nextAssetsMap.set(stage1.meta.id, stage1.runtime);
+            newMetas.push(stage1.meta);
+            pendingRawStage2.push({
+              file: blob,
+              fileName: rawName,
+              hash: stage1.hash,
+              assetId: stage1.meta.id,
+            });
+
+            const layerId = `layer_${Date.now().toString(36)}_${i}_${Math.random()
+              .toString(36)
+              .slice(2, 6)}`;
+            newLayers.push(
+              createFullPhotoLayer({
+                id: layerId,
+                name: stage1.meta.name,
+                asset: stage1.meta,
+                canvasWidth: doc.canvas.width,
+                canvasHeight: doc.canvas.height,
+                offsetIndex: existingCount + i,
+              })
+            );
+            continue;
+          }
+
+          // Fallback when RAW contains no embedded preview: run Stage 2 directly
+          const stage2 = await prepareRawStage2SmartPreview({
+            file: blob,
+            fileName: rawName,
+            hash: stage1.hash,
+          });
+          nextAssetsMap.set(stage2.meta.id, stage2.runtime);
+          newMetas.push(stage2.meta);
+
+          const layerId = `layer_${Date.now().toString(36)}_${i}_${Math.random()
+            .toString(36)
+            .slice(2, 6)}`;
+          newLayers.push(
+            createFullPhotoLayer({
+              id: layerId,
+              name: stage2.meta.name,
+              asset: stage2.meta,
+              canvasWidth: doc.canvas.width,
+              canvasHeight: doc.canvas.height,
+              offsetIndex: existingCount + i,
+            })
+          );
+          continue;
+        }
+
         const prepared = await prepareImportedPhoto(blob, rawName, 4096);
         if (prepared.wasDownscaled) downscaledCount++;
 
@@ -1943,7 +2229,30 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         activeCutoutStampSession: null,
       });
 
-      if (downscaledCount > 0) {
+      // Kick off non-blocking Stage 2 WASM Worker 16-bit Float16 Smart Preview development
+      for (const job of pendingRawStage2) {
+        finalizeRawStage2InBackground({
+          ...job,
+          getState: get,
+          setState: set,
+        });
+      }
+
+      if (pendingRawStage2.length > 0) {
+        get().pushToast(
+          newLayers.length === 1
+            ? `Placed "${newLayers[0].name}" — developing 16-bit linear RAW in background…`
+            : `Placed ${newLayers.length} photos — developing ${pendingRawStage2.length} RAW file(s) in background…`,
+          'info'
+        );
+      } else if (rawCount > 0) {
+        get().pushToast(
+          newLayers.length === 1
+            ? `Developed 16-bit linear RAW "${newLayers[0].name}"`
+            : `Added ${newLayers.length} photos (${rawCount} linear RAW)`,
+          'success'
+        );
+      } else if (downscaledCount > 0) {
         get().pushToast(
           `Optimized ${downscaledCount} ultra-large photo(s) to 4K max side for smooth editing`,
           'info'
@@ -1986,9 +2295,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   newProject(name = 'Untitled RavenScrap', width = 1920, height = 1440) {
     get().pause();
+    cancelInteractiveColorDragSettle(get);
     get().fragmentCache.clear();
     get().videoEdgeCache.clear();
     get().videoPool.dispose();
+    linearRawCache.sleepAll();
     const fresh = createEmptyDocument(name);
     fresh.canvas.width = width;
     fresh.canvas.height = height;
@@ -2009,6 +2320,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       activeCropSession: null,
       compareOriginalLayerId: null,
       wandFeedback: null,
+      isInteractiveColorPreview: false,
       activeStroke: [],
       queuedRipStrokes: [],
     });
@@ -2022,15 +2334,36 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   async importProjectArchive(file) {
     get().pause();
+    cancelInteractiveColorDragSettle(get);
     set({ isBusy: true });
     try {
-      const { document: rawDoc, assetBlobs, missingAssetIds } =
+      const { document: rawDoc, assetBlobs, rawPreviews, missingAssetIds } =
         await parseProjectZipArchive(file);
       const importedDoc = normalizeRestoredDocument(rawDoc);
       const nextRuntimes = new Map<string, LoadedAssetRuntime>();
+      linearRawCache.sleepAll();
 
       for (const [assetId, meta] of Object.entries(importedDoc.assets)) {
         const blob = assetBlobs.get(assetId);
+        const rawPreview = rawPreviews.get(assetId);
+
+        if (rawPreview) {
+          const runtime = await hydrateRuntimeFromRawSmartPreview(
+            meta,
+            { ...rawPreview, rawSourceBlob: blob },
+            { persistPreviewToIdb: true }
+          );
+          nextRuntimes.set(assetId, runtime);
+          if (blob) {
+            try {
+              await persistAssetBlob(meta.hash, meta.mimeType, blob);
+            } catch {
+              // Non-fatal if browser quota reached; Smart Preview is already persisted
+            }
+          }
+          continue;
+        }
+
         if (!blob) continue;
         const runtime = await hydrateRuntimeAssetFromBlob(meta, blob);
         nextRuntimes.set(assetId, runtime);
@@ -2042,6 +2375,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       }
 
       const maskMap = await hydrateMasksFromLoadedAssets(importedDoc, nextRuntimes);
+      const initialSelectedIds =
+        importedDoc.layers.length > 0
+          ? [importedDoc.layers[importedDoc.layers.length - 1].id]
+          : [];
 
       get().fragmentCache.clear();
       get().videoEdgeCache.clear();
@@ -2055,10 +2392,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         playheadTick: 0,
         selectedKeyframe: null,
         selectedGroupIds: [],
-        selectedLayerIds:
-          importedDoc.layers.length > 0
-            ? [importedDoc.layers[importedDoc.layers.length - 1].id]
-            : [],
+        selectedLayerIds: initialSelectedIds,
         selectedClipIds:
           importedDoc.timeline && importedDoc.timeline.videoClips.length > 0
             ? [importedDoc.timeline.videoClips[importedDoc.timeline.videoClips.length - 1].id]
@@ -2069,9 +2403,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         activeCropSession: null,
         compareOriginalLayerId: null,
         wandFeedback: null,
+        isInteractiveColorPreview: false,
         activeStroke: [],
         queuedRipStrokes: [],
       });
+      wakeSleepingRawLayers(initialSelectedIds, get, set);
       get().fitCanvasToViewport();
       await saveActiveProjectToDb(importedDoc);
       void get().refreshStorageQuota();
@@ -2912,6 +3248,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         compareOriginalLayerId:
           s.compareOriginalLayerId === targetLayer.id ? null : s.compareOriginalLayerId,
       }));
+      wakeSleepingRawLayers([targetLayer.id], get, set);
       get().pushToast(`Pasted Develop to mask "${targetMask.name}"`, 'success');
       return true;
     }
@@ -2979,6 +3316,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           ? null
           : s.compareOriginalLayerId,
     }));
+    wakeSleepingRawLayers(unlockedTargets.map((l) => l.id), get, set);
     get().pushToast(
       unlockedTargets.length === 1
         ? `Pasted Develop to "${unlockedTargets[0].name}"`
@@ -3126,6 +3464,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   updateActiveDevelop(layerId, updater, label = 'Adjust Develop', coalesceKey) {
     const { document: doc, activeMaskTarget } = get();
+    wakeSleepingRawLayers([layerId], get, set);
+    if (coalesceKey) {
+      scheduleInteractiveColorDragSettle(layerId, get, set);
+    }
 
     if (activeMaskTarget.kind === 'adjustment-mask') {
       const maskId = activeMaskTarget.id;
@@ -5587,11 +5929,17 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       startTick = 0;
     }
 
+    cancelInteractiveColorDragSettle(get);
     state.fragmentCache.setPlaybackPinned(true);
     state.videoEdgeCache.setPlaybackPinned(true);
+    linearRawCache.sleepAll();
     state.audioScheduler.start(state.document, state.assets, startTick);
 
-    set({ isPlaying: true, playheadTick: startTick });
+    set({
+      isPlaying: true,
+      playheadTick: startTick,
+      isInteractiveColorPreview: false,
+    });
     playbackOriginMs = performance.now();
     playbackOriginTick = startTick;
 
@@ -5641,6 +5989,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     state.videoPool.pauseAll();
     if (state.isPlaying) {
       set({ isPlaying: false });
+      wakeSleepingRawLayers(get().selectedLayerIds, get, set);
     }
   },
 
@@ -5814,6 +6163,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           ? s.selectedKeyframe
           : null,
     }));
+    wakeSleepingRawLayers(layerIds, get, set);
   },
 
   setSelectedKeyframe(ref) {
@@ -5843,15 +6193,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       const name = names?.[i] ?? (f instanceof File ? f.name : `Media ${i + 1}`);
-      const mime = (f.type || '').toLowerCase();
-      const ext = name.toLowerCase().split('.').pop() ?? '';
 
-      if (mime.startsWith('video/') || ['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
+      if (isVideoMediaFile(f, name)) {
         videoFiles.push({ blob: f, name });
-      } else if (
-        mime.startsWith('audio/') ||
-        ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'].includes(ext)
-      ) {
+      } else if (isAudioMediaFile(f, name)) {
         audioFiles.push({ blob: f, name });
       } else {
         imageFiles.push(f);

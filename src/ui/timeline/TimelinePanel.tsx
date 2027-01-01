@@ -13,6 +13,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { isSupportedMediaFile } from '@core/media/rawFormats';
 import { useEditorStore } from '@ui/store/useEditorStore';
 import {
   LAYER_DRAG_MIME,
@@ -22,16 +23,8 @@ import {
 } from './TimelineCanvas';
 import { TransportBar } from './TransportBar';
 
-const SUPPORTED_MEDIA_EXT_RE =
-  /\.(png|jpe?g|webp|gif|avif|mp4|m4v|mov|webm|mp3|m4a|wav|ogg|aac|flac)$/i;
-
 export function isSupportedTimelineDropFile(file: File): boolean {
-  return (
-    file.type.startsWith('image/') ||
-    file.type.startsWith('video/') ||
-    file.type.startsWith('audio/') ||
-    SUPPORTED_MEDIA_EXT_RE.test(file.name)
-  );
+  return isSupportedMediaFile(file, { allowAudio: true });
 }
 
 function hasFileTransfer(e: React.DragEvent<HTMLElement>): boolean {

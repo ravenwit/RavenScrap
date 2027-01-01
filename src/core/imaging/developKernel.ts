@@ -72,14 +72,18 @@ export function isNeutralDevelopSettings(raw?: Partial<ColorAdjustments> | null)
   );
 }
 
-/**
- * Applies creative preset baseline on top of user's explicit sliders.
- */
-function resolvePresetEffectiveSettings(raw: ColorAdjustments): {
+export interface ResolvedPresetDevelopSettings {
   settings: ColorAdjustments;
   sepiaAmount: number;
   forceGrayscale: boolean;
-} {
+}
+
+/**
+ * Applies creative preset baseline on top of user's explicit sliders.
+ */
+export function resolvePresetEffectiveSettings(
+  raw: ColorAdjustments
+): ResolvedPresetDevelopSettings {
   const s = normalizeColorAdjustments(raw);
   let sepiaAmount = 0;
   let forceGrayscale = false;
@@ -127,6 +131,35 @@ function resolvePresetEffectiveSettings(raw: ColorAdjustments): {
   }
 
   return { settings: s, sepiaAmount, forceGrayscale };
+}
+
+/**
+ * Checks whether all post-linear display & spatial stages (Shadows, Whites, Blacks, Contrast,
+ * Curves, 8-Band HSL, 3-Way Color Grading, Vibrance/Saturation, Grayscale/Sepia, Dehaze,
+ * Texture/Clarity/Sharpening, Film Grain) are neutral.
+ */
+export function isNeutralPostLinearDisplaySettings(
+  resolved: ResolvedPresetDevelopSettings
+): boolean {
+  const c = resolved.settings;
+  return (
+    !resolved.forceGrayscale &&
+    resolved.sepiaAmount < 1e-4 &&
+    Math.abs(c.contrast) < 0.5 &&
+    Math.abs(c.shadows) < 0.5 &&
+    Math.abs(c.whites) < 0.5 &&
+    Math.abs(c.blacks) < 0.5 &&
+    Math.abs(c.vibrance) < 0.5 &&
+    Math.abs(c.saturation) < 0.5 &&
+    isNeutralCurves(c.curves) &&
+    isNeutralHslMixer(c.hsl) &&
+    isNeutralColorGrading(c.grading) &&
+    Math.abs(c.details.texture) < 0.5 &&
+    Math.abs(c.details.clarity) < 0.5 &&
+    c.details.sharpening < 0.5 &&
+    Math.abs(c.details.dehaze) < 0.5 &&
+    c.details.grain.amount < 0.5
+  );
 }
 
 // 8-band hue centers in degrees [0..360)
@@ -278,19 +311,30 @@ function wheelTintRgb(hueDeg: number, sat0to100: number): [number, number, numbe
   return [(tr - 0.5) * strength, (tg - 0.5) * strength, (tb - 0.5) * strength];
 }
 
+function sampleCurveLutFloat(lut: Uint8Array, val01: number): number {
+  const scaled = clamp01(val01) * 255;
+  const i0 = scaled >= 255 ? 255 : scaled | 0;
+  const frac = scaled - i0;
+  if (frac <= 1e-6 || i0 >= 255) {
+    return lut[i0] / 255;
+  }
+  return (lut[i0] + (lut[i0 + 1] - lut[i0]) * frac) / 255;
+}
+
 /**
- * Processes an RGBA Uint8ClampedArray in-place (or blended through an optional 8-bit `maskAlpha` buffer
- * with `maskOpacity` in [0..1]) using the full Lightroom-grade Develop pipeline.
+ * Shared Develop execution engine for both 8-bit `RGBA` buffers and 16-bit scene-linear RAW
+ * post-tone-mapped `Float32Array` RGB buffers (`floatRgbInput` of length `width * height * 3` in `[0..1]`).
+ * When `floatRgbInput` is supplied, deep shadow lifts, Dehaze, Tone Curves, HSL, and 3-Way Color Grading
+ * evaluate directly on unquantized 32-bit floats before writing `rgba`.
  */
-export function processDevelopBuffer(params: {
+export function applyResolvedDevelopStages(params: {
   rgba: Uint8ClampedArray;
   width: number;
   height: number;
-  develop: Partial<ColorAdjustments>;
-  /** Scale ratio of this bitmap relative to source pixels (so blur/grain radii scale consistently at preview & 4K!). */
+  resolved: ResolvedPresetDevelopSettings;
+  floatRgbInput?: Float32Array | null;
   pixelScale?: number;
   seed?: number;
-  /** Optional 1-byte-per-pixel mask alpha [0..255] matching width*height. */
   maskAlpha?: Uint8Array | null;
   maskOpacity?: number;
   maskInverted?: boolean;
@@ -299,7 +343,8 @@ export function processDevelopBuffer(params: {
     rgba,
     width,
     height,
-    develop: rawDevelop,
+    resolved,
+    floatRgbInput = null,
     pixelScale = 1,
     seed = 1337,
     maskAlpha = null,
@@ -308,12 +353,8 @@ export function processDevelopBuffer(params: {
   } = params;
 
   if (width <= 0 || height <= 0 || maskOpacity <= 0.002) return;
-  if (isNeutralDevelopSettings(rawDevelop)) return;
 
-  const { settings: dev, sepiaAmount, forceGrayscale } = resolvePresetEffectiveSettings(
-    normalizeColorAdjustments(rawDevelop)
-  );
-
+  const { settings: dev, sepiaAmount, forceGrayscale } = resolved;
   const numPixels = width * height;
   // Snapshot original pixels if we are blending through a partial/local brush mask
   const baseCopy = maskAlpha || maskOpacity < 0.999 ? new Uint8ClampedArray(rgba) : null;
@@ -328,9 +369,14 @@ export function processDevelopBuffer(params: {
   let darkChannelSmooth: Float32Array | null = null;
   if (hasDehaze) {
     const minRgb = new Float32Array(numPixels);
-    for (let p = 0, i = 0; p < numPixels; p++, i += 4) {
-      const m = Math.min(rgba[i], rgba[i + 1], rgba[i + 2]) / 255;
-      minRgb[p] = m;
+    if (floatRgbInput) {
+      for (let p = 0, j = 0; p < numPixels; p++, j += 3) {
+        minRgb[p] = Math.min(floatRgbInput[j], floatRgbInput[j + 1], floatRgbInput[j + 2]);
+      }
+    } else {
+      for (let p = 0, i = 0; p < numPixels; p++, i += 4) {
+        minRgb[p] = Math.min(rgba[i], rgba[i + 1], rgba[i + 2]) / 255;
+      }
     }
     const rDehaze = Math.max(2, Math.round(10 * Math.max(0.35, pixelScale)));
     darkChannelSmooth = boxBlurFloat32(minRgb, width, height, rDehaze);
@@ -343,7 +389,8 @@ export function processDevelopBuffer(params: {
   const wbG = 1 - 0.15 * tint;
   const wbB = 1 - 0.30 * temp + 0.10 * tint;
 
-  const expGain = Math.pow(2, dev.exposure + dev.brightness / 100);
+  const hasLinearExposure = Math.abs(dev.exposure) >= 1e-4 || Math.abs(dev.brightness) >= 1e-4;
+  const expGain = hasLinearExposure ? Math.pow(2, dev.exposure + dev.brightness / 100) : 1;
   const contrastAmt = dev.contrast / 100;
   const hiAmt = dev.highlights / 100;
   const shAmt = dev.shadows / 100;
@@ -365,7 +412,7 @@ export function processDevelopBuffer(params: {
   const gradeBlend = 0.5 + 0.8 * (dev.grading.blending / 100);
 
   // 2. Per-pixel point + dehaze loop
-  for (let p = 0, i = 0; p < numPixels; p++, i += 4) {
+  for (let p = 0, i = 0, j = 0; p < numPixels; p++, i += 4, j += 3) {
     const alpha = rgba[i + 3];
     if (alpha === 0) continue;
 
@@ -375,9 +422,9 @@ export function processDevelopBuffer(params: {
       if (rawM === 0) continue;
     }
 
-    let r = (rgba[i] / 255) * wbR;
-    let g = (rgba[i + 1] / 255) * wbG;
-    let b = (rgba[i + 2] / 255) * wbB;
+    let r = (floatRgbInput ? floatRgbInput[j] : rgba[i] / 255) * wbR;
+    let g = (floatRgbInput ? floatRgbInput[j + 1] : rgba[i + 1] / 255) * wbG;
+    let b = (floatRgbInput ? floatRgbInput[j + 2] : rgba[i + 2] / 255) * wbB;
 
     // Atmospheric Dehaze / Mist prior
     if (darkChannelSmooth) {
@@ -390,9 +437,11 @@ export function processDevelopBuffer(params: {
     }
 
     // Exposure
-    r *= expGain;
-    g *= expGain;
-    b *= expGain;
+    if (hasLinearExposure) {
+      r *= expGain;
+      g *= expGain;
+      b *= expGain;
+    }
 
     // Soft highlight roll-off above 1.0 before tone recovery
     if (r > 1) r = 1 + Math.tanh(r - 1) * 0.15;
@@ -403,46 +452,54 @@ export function processDevelopBuffer(params: {
     b = clamp01(b);
 
     // Luminance-preserving Highlights / Shadows / Whites / Blacks / Contrast
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let nextLum = lum;
+    if (shAmt !== 0 || hiAmt !== 0 || bkAmt !== 0 || whAmt !== 0 || contrastAmt !== 0) {
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      let nextLum = lum;
 
-    if (shAmt !== 0) {
-      const wSh = Math.pow(1 - nextLum, 1.8) * (0.35 + 0.65 * Math.sin(Math.PI * Math.pow(nextLum, 0.6)));
-      nextLum += shAmt * 0.36 * wSh;
-    }
-    if (hiAmt !== 0) {
-      const wHi = Math.pow(nextLum, 1.8) * (0.35 + 0.65 * Math.sin(Math.PI * Math.pow(1 - nextLum, 0.6)));
-      nextLum += hiAmt * 0.36 * wHi;
-    }
-    if (bkAmt !== 0) {
-      nextLum += bkAmt * 0.22 * Math.pow(1 - clamp01(nextLum), 2.8);
-    }
-    if (whAmt !== 0) {
-      nextLum += whAmt * 0.22 * Math.pow(clamp01(nextLum), 2.8);
-    }
-    if (contrastAmt !== 0) {
-      const centered = clamp01(nextLum) - 0.5;
-      nextLum = 0.5 + centered * (1 + contrastAmt * 0.85 * (1 - 1.2 * centered * centered));
+      if (shAmt !== 0) {
+        const wSh = Math.pow(1 - nextLum, 1.8) * (0.35 + 0.65 * Math.sin(Math.PI * Math.pow(nextLum, 0.6)));
+        nextLum += shAmt * 0.36 * wSh;
+      }
+      if (hiAmt !== 0) {
+        const wHi = Math.pow(nextLum, 1.8) * (0.35 + 0.65 * Math.sin(Math.PI * Math.pow(1 - nextLum, 0.6)));
+        nextLum += hiAmt * 0.36 * wHi;
+      }
+      if (bkAmt !== 0) {
+        nextLum += bkAmt * 0.22 * Math.pow(1 - clamp01(nextLum), 2.8);
+      }
+      if (whAmt !== 0) {
+        nextLum += whAmt * 0.22 * Math.pow(clamp01(nextLum), 2.8);
+      }
+      if (contrastAmt !== 0) {
+        const centered = clamp01(nextLum) - 0.5;
+        nextLum = 0.5 + centered * (1 + contrastAmt * 0.85 * (1 - 1.2 * centered * centered));
+      }
+
+      nextLum = clamp01(nextLum);
+      if (lum > 1e-4) {
+        const ratio = nextLum / lum;
+        // Blend toward pure ratio with soft highlight desaturation safety
+        r = clamp01(r * ratio + (nextLum - r * ratio) * (nextLum > 0.92 ? (nextLum - 0.92) * 4 : 0));
+        g = clamp01(g * ratio + (nextLum - g * ratio) * (nextLum > 0.92 ? (nextLum - 0.92) * 4 : 0));
+        b = clamp01(b * ratio + (nextLum - b * ratio) * (nextLum > 0.92 ? (nextLum - 0.92) * 4 : 0));
+      } else {
+        r = nextLum;
+        g = nextLum;
+        b = nextLum;
+      }
     }
 
-    nextLum = clamp01(nextLum);
-    if (lum > 1e-4) {
-      const ratio = nextLum / lum;
-      // Blend toward pure ratio with soft highlight desaturation safety
-      r = clamp01(r * ratio + (nextLum - r * ratio) * (nextLum > 0.92 ? (nextLum - 0.92) * 4 : 0));
-      g = clamp01(g * ratio + (nextLum - g * ratio) * (nextLum > 0.92 ? (nextLum - 0.92) * 4 : 0));
-      b = clamp01(b * ratio + (nextLum - b * ratio) * (nextLum > 0.92 ? (nextLum - 0.92) * 4 : 0));
-    } else {
-      r = nextLum;
-      g = nextLum;
-      b = nextLum;
-    }
-
-    // Tone Curves (Master + R/G/B Point & Parametric LUT)
+    // Tone Curves (Master + R/G/B Point & Parametric LUT, sub-LSB float interpolated for RAW)
     if (curveLuts) {
-      r = curveLuts.combinedR[clampByte(r * 255)] / 255;
-      g = curveLuts.combinedG[clampByte(g * 255)] / 255;
-      b = curveLuts.combinedB[clampByte(b * 255)] / 255;
+      if (floatRgbInput) {
+        r = sampleCurveLutFloat(curveLuts.combinedR, r);
+        g = sampleCurveLutFloat(curveLuts.combinedG, g);
+        b = sampleCurveLutFloat(curveLuts.combinedB, b);
+      } else {
+        r = curveLuts.combinedR[clampByte(r * 255)] / 255;
+        g = curveLuts.combinedG[clampByte(g * 255)] / 255;
+        b = curveLuts.combinedB[clampByte(b * 255)] / 255;
+      }
     }
 
     // 8-Band HSL Color Mixer
@@ -615,6 +672,52 @@ export function processDevelopBuffer(params: {
   }
 
   void hasSpatial;
+}
+
+/**
+ * Processes an RGBA Uint8ClampedArray in-place (or blended through an optional 8-bit `maskAlpha` buffer
+ * with `maskOpacity` in [0..1]) using the full Lightroom-grade Develop pipeline.
+ */
+export function processDevelopBuffer(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  develop: Partial<ColorAdjustments>;
+  /** Scale ratio of this bitmap relative to source pixels (so blur/grain radii scale consistently at preview & 4K!). */
+  pixelScale?: number;
+  seed?: number;
+  /** Optional 1-byte-per-pixel mask alpha [0..255] matching width*height. */
+  maskAlpha?: Uint8Array | null;
+  maskOpacity?: number;
+  maskInverted?: boolean;
+}): void {
+  const {
+    rgba,
+    width,
+    height,
+    develop: rawDevelop,
+    pixelScale = 1,
+    seed = 1337,
+    maskAlpha = null,
+    maskOpacity = 1,
+    maskInverted = false,
+  } = params;
+
+  if (width <= 0 || height <= 0 || maskOpacity <= 0.002) return;
+  if (isNeutralDevelopSettings(rawDevelop)) return;
+
+  const resolved = resolvePresetEffectiveSettings(normalizeColorAdjustments(rawDevelop));
+  applyResolvedDevelopStages({
+    rgba,
+    width,
+    height,
+    resolved,
+    pixelScale,
+    seed,
+    maskAlpha,
+    maskOpacity,
+    maskInverted,
+  });
 }
 
 export interface AutoEnhanceTonePatch {

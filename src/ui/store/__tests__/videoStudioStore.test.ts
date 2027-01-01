@@ -980,10 +980,15 @@ describe('Video Motion Studio Store End-to-End Integration', () => {
     expect(resolveNonCollidingKeyframeTick(900, occupied, 0, 2400)).toBe(900);
     expect(resolveNonCollidingKeyframeTick(2400, new Set([2400]), 0, 2400)).toBe(2399);
 
-    // Timeline file drop filter accepts image/video/audio by MIME or extension and rejects non-media files
+    // Timeline file drop filter accepts image/RAW/video/audio by MIME or extension and rejects non-media files
     expect(isSupportedTimelineDropFile(new File([], 'clip.mp4', { type: 'video/mp4' }))).toBe(true);
     expect(isSupportedTimelineDropFile(new File([], 'beat.wav', { type: '' }))).toBe(true);
     expect(isSupportedTimelineDropFile(new File([], 'photo.png', { type: 'image/png' }))).toBe(true);
+    expect(isSupportedTimelineDropFile(new File([], 'iphone_proraw.dng', { type: '' }))).toBe(true);
+    expect(isSupportedTimelineDropFile(new File([], 'canon_r5.CR3', { type: '' }))).toBe(true);
+    expect(isSupportedTimelineDropFile(new File([], 'nikon_z8.nef', { type: 'image/tiff' }))).toBe(true);
+    expect(isSupportedTimelineDropFile(new File([], 'sony_a7.arw', { type: '' }))).toBe(true);
+    expect(isSupportedTimelineDropFile(new File([], 'fuji_xt5.raf', { type: '' }))).toBe(true);
     expect(isSupportedTimelineDropFile(new File([], 'notes.txt', { type: 'text/plain' }))).toBe(false);
     expect(isSupportedTimelineDropFile(new File([], 'doc.pdf', { type: 'application/pdf' }))).toBe(false);
   });

@@ -5,11 +5,19 @@ import type {
 } from '@core/document/types';
 import { getPolygonBounds } from '@core/geometry/polygon';
 import { isNeutralDevelopSettings } from '@core/imaging/developKernel';
+import {
+  developLinearRawRoiToRgba8,
+  type LinearLocalMaskSpec,
+} from '@core/imaging/rawDevelopKernel';
 import { edgeStyleRegistry } from '@core/registries/registry';
 import type {
   EvaluatedGpuColor,
   EvaluatedMaskTransform,
 } from '@core/timeline/evaluator';
+import {
+  linearRawCache,
+  type LinearRawCacheInput,
+} from '@engine/media/linearRawCache';
 import {
   drawAlignedMaskToContext,
   sampleAlignedMaskAlpha,
@@ -31,6 +39,18 @@ export interface LoadedAssetRuntime {
   width: number;
   height: number;
   thumbUrl: string;
+  /** Content hash for linearRawCache & IndexedDB lookup. */
+  hash?: string;
+  /** True when backed by a camera RAW file / Float16 scene-linear Smart Preview. */
+  isRaw?: boolean;
+  /** True during Stage 1 (<20ms embedded JPEG preview) while Stage 2 Worker finishes Float16 decode. */
+  isRawDeveloping?: boolean;
+  /** Monotonic counter bumped when Stage 2 completes or wakes from IndexedDB to invalidate caches. */
+  rawVersion?: number;
+  /** Optional cold original RAW File/Blob handle (disk-backed, ~0 B RAM) when `blob` holds `neutralBlob`. */
+  rawSourceBlob?: Blob;
+  /** Human-readable camera make & model (e.g., "Canon EOS R5"). */
+  rawCameraName?: string;
   posterCanvas?: HTMLCanvasElement;
   audioBuffer?: AudioBuffer | null;
   durationTicks?: number;
@@ -61,6 +81,128 @@ function pickScaleBucket(desiredScale: number): number {
     if (desiredScale <= b * 1.12) return b;
   }
   return SCALE_BUCKETS[SCALE_BUCKETS.length - 1];
+}
+
+let linearRoiScratchCanvas: HTMLCanvasElement | null = null;
+
+function renderLinearRawRoiScratchCanvas(params: {
+  linearRaw: LinearRawCacheInput;
+  docWidth: number;
+  docHeight: number;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  targetW: number;
+  targetH: number;
+  layer: FragmentLayer;
+  masks: Map<string, MaskRuntime>;
+  skipDevelop?: boolean;
+  skipAdjustmentMaskId?: string;
+  skipAdjustmentMaskIds?: ReadonlySet<string>;
+  forceFullAdjustmentMaskId?: string;
+}): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const {
+    linearRaw,
+    docWidth,
+    docHeight,
+    offsetX,
+    offsetY,
+    scale,
+    targetW,
+    targetH,
+    layer,
+    masks,
+    skipDevelop = false,
+    skipAdjustmentMaskId,
+    skipAdjustmentMaskIds,
+    forceFullAdjustmentMaskId,
+  } = params;
+
+  if (!linearRoiScratchCanvas) {
+    linearRoiScratchCanvas = document.createElement('canvas');
+  }
+  if (
+    linearRoiScratchCanvas.width !== targetW ||
+    linearRoiScratchCanvas.height !== targetH
+  ) {
+    linearRoiScratchCanvas.width = targetW;
+    linearRoiScratchCanvas.height = targetH;
+  }
+
+  const roiCtx = linearRoiScratchCanvas.getContext('2d', {
+    willReadFrequently: true,
+  });
+  if (!roiCtx) return null;
+
+  const localMasks: LinearLocalMaskSpec[] = [];
+  if (!skipDevelop) {
+    const adjMasks = layer.adjustmentMasks ?? [];
+    for (let idx = 0; idx < adjMasks.length; idx++) {
+      const am = adjMasks[idx];
+      const isForcedFull = forceFullAdjustmentMaskId === am.id;
+      if (!isForcedFull && (!am.enabled || am.opacity <= 0.002)) continue;
+      if (
+        skipAdjustmentMaskId === am.id ||
+        skipAdjustmentMaskIds?.has(am.id)
+      ) {
+        continue;
+      }
+      if (isNeutralDevelopSettings(am.develop)) continue;
+
+      if (isForcedFull) {
+        localMasks.push({
+          develop: am.develop,
+          maskAlpha: null,
+          opacity: 1,
+          inverted: false,
+          seedOffset: (idx + 1) * 997,
+        });
+        continue;
+      }
+
+      const mRuntime = masks.get(am.maskId);
+      if (!mRuntime) continue;
+
+      const maskAlpha = sampleAlignedMaskAlpha({
+        mask: mRuntime,
+        offsetX,
+        offsetY,
+        scale,
+        targetW,
+        targetH,
+        featherPx: am.feather,
+      });
+      localMasks.push({
+        develop: am.develop,
+        maskAlpha,
+        opacity: am.opacity,
+        inverted: am.inverted,
+        seedOffset: (idx + 1) * 997,
+      });
+    }
+  }
+
+  const imgData = roiCtx.getImageData(0, 0, targetW, targetH);
+  developLinearRawRoiToRgba8({
+    f16Rgb: linearRaw.f16Rgb,
+    linearWidth: linearRaw.width,
+    linearHeight: linearRaw.height,
+    docWidth,
+    docHeight,
+    toneHint: linearRaw.toneHint,
+    offsetX,
+    offsetY,
+    scale,
+    targetW,
+    targetH,
+    develop: skipDevelop ? null : layer.appearance.color,
+    localMasks,
+    seed: layer.edgeStyle.seed,
+    rgbaOut: imgData.data,
+  });
+  roiCtx.putImageData(imgData, 0, 0);
+  return linearRoiScratchCanvas;
 }
 
 function applyLayerTransparencyMask(
@@ -123,8 +265,10 @@ export function rasterizeFragmentToCanvas(
     skipLayerMask?: boolean;
     skipAdjustmentMaskId?: string;
     skipAdjustmentMaskIds?: ReadonlySet<string>;
+    forceFullAdjustmentMaskId?: string;
     skipDevelop?: boolean;
     sourceOverride?: CanvasImageSource;
+    linearRawOverride?: LinearRawCacheInput | null;
   }
 ): RenderedFragmentBitmap | null {
   const bounds = getPolygonBounds(layer.mask);
@@ -152,7 +296,34 @@ export function rasterizeFragmentToCanvas(
   if (!ctx) return null;
   ctx.clearRect(0, 0, targetW, targetH);
 
+  const activeLinearRaw =
+    !options?.sourceOverride
+      ? options?.linearRawOverride ??
+        (asset.isRaw && asset.hash ? linearRawCache.getIfLoaded(asset.hash) : undefined)
+      : undefined;
+
+  const preAlignedRoiSource = activeLinearRaw
+    ? renderLinearRawRoiScratchCanvas({
+        linearRaw: activeLinearRaw,
+        docWidth: asset.width,
+        docHeight: asset.height,
+        offsetX,
+        offsetY,
+        scale,
+        targetW,
+        targetH,
+        layer,
+        masks,
+        skipDevelop: options?.skipDevelop,
+        skipAdjustmentMaskId: options?.skipAdjustmentMaskId,
+        skipAdjustmentMaskIds: options?.skipAdjustmentMaskIds,
+        forceFullAdjustmentMaskId: options?.forceFullAdjustmentMaskId,
+      }) ?? undefined
+    : undefined;
+
   // 1. Render clipped photo/video + craft edge style
+  // When `preAlignedRoiSource` is present, photo pixels were already developed in 16-bit scene-linear
+  // Float16 space BEFORE craft edge rendering, keeping paper pulp borders pure untinted white!
   plugin.renderFragment(ctx, {
     source: options?.sourceOverride ?? asset.posterCanvas ?? asset.image,
     sourceWidth: asset.width,
@@ -163,10 +334,11 @@ export function rasterizeFragmentToCanvas(
     scale,
     seed: layer.edgeStyle.seed,
     params: layer.edgeStyle.params,
+    preAlignedRoiSource,
   });
 
-  if (!options?.skipDevelop) {
-    // 2. Apply Global Lightroom-grade Develop settings
+  if (!options?.skipDevelop && !preAlignedRoiSource) {
+    // 2. Apply Global Lightroom-grade Develop settings (8-bit fallback / standard raster path)
     applyColorAdjustmentsToCanvas(canvas, layer.appearance.color, {
       pixelScale: scale,
       seed: layer.edgeStyle.seed,
@@ -176,7 +348,8 @@ export function rasterizeFragmentToCanvas(
     const adjMasks = layer.adjustmentMasks ?? [];
     for (let idx = 0; idx < adjMasks.length; idx++) {
       const am = adjMasks[idx];
-      if (!am.enabled || am.opacity <= 0.002) continue;
+      const isForcedFull = options?.forceFullAdjustmentMaskId === am.id;
+      if (!isForcedFull && (!am.enabled || am.opacity <= 0.002)) continue;
       if (
         options?.skipAdjustmentMaskId === am.id ||
         options?.skipAdjustmentMaskIds?.has(am.id)
@@ -184,6 +357,15 @@ export function rasterizeFragmentToCanvas(
         continue;
       }
       if (isNeutralDevelopSettings(am.develop)) continue;
+
+      if (isForcedFull) {
+        applyColorAdjustmentsToCanvas(canvas, am.develop, {
+          pixelScale: scale,
+          seed: (layer.edgeStyle.seed + (idx + 1) * 997) >>> 0,
+        });
+        continue;
+      }
+
       const mRuntime = masks.get(am.maskId);
       if (!mRuntime) continue;
 
@@ -291,18 +473,35 @@ export class LiveBrushPreviewSession {
       this.baseBitmap = base;
 
       if (am && !isNeutralDevelopSettings(am.develop)) {
-        const adj = document.createElement('canvas');
-        adj.width = base.canvas.width;
-        adj.height = base.canvas.height;
-        const actx = adj.getContext('2d', { willReadFrequently: true });
-        if (actx) {
-          actx.drawImage(base.canvas, 0, 0);
-          applyColorAdjustmentsToCanvas(adj, am.develop, {
-            pixelScale: base.scale,
-            seed: layer.edgeStyle.seed + 777,
-          });
+        if (asset.isRaw && asset.hash && linearRawCache.has(asset.hash)) {
+          // Scene-linear Float16 A/B buffer so live brush dabs reveal true >1.0 RAW highlight recovery!
+          const fullRawAdj = rasterizeFragmentToCanvas(
+            layer,
+            asset,
+            masks,
+            bucket,
+            896,
+            undefined,
+            {
+              skipLayerMask: true,
+              forceFullAdjustmentMaskId: adjustmentMaskId,
+            }
+          );
+          this.fullAdjustedCanvas = fullRawAdj?.canvas ?? null;
+        } else {
+          const adj = document.createElement('canvas');
+          adj.width = base.canvas.width;
+          adj.height = base.canvas.height;
+          const actx = adj.getContext('2d', { willReadFrequently: true });
+          if (actx) {
+            actx.drawImage(base.canvas, 0, 0);
+            applyColorAdjustmentsToCanvas(adj, am.develop, {
+              pixelScale: base.scale,
+              seed: layer.edgeStyle.seed + 777,
+            });
+          }
+          this.fullAdjustedCanvas = adj;
         }
-        this.fullAdjustedCanvas = adj;
       }
     }
 
@@ -701,6 +900,7 @@ function applyAnimatedLayerMaskToContext(params: {
 
 interface ExtendedCacheEntry extends CacheEntry {
   contentSig: string;
+  renderedWithLinear16: boolean;
 }
 
 /**
@@ -713,6 +913,8 @@ export class FragmentBitmapCache {
   private readonly maxBytes: number;
   private readonly maxPreviewSide: number;
   private playbackPinned = false;
+  private interactiveColorDrag = false;
+  private interactiveColorDragLayerId: string | null = null;
   private compositeScratch: HTMLCanvasElement | null = null;
   private filterScratch: HTMLCanvasElement | null = null;
   private adjScratch: HTMLCanvasElement | null = null;
@@ -730,8 +932,25 @@ export class FragmentBitmapCache {
     this.playbackPinned = pinned;
   }
 
+  /**
+   * Caps live Develop slider drag previews to `512px` (`<3 ms/frame` on CPU Float16 ROI),
+   * scoped to `layerId` (when provided) so untouched background layers keep 100% cache hits,
+   * refining automatically to full `1024-1536px` 100ms after slider release.
+   */
+  setInteractiveColorDrag(active: boolean, layerId?: string | null): void {
+    this.interactiveColorDrag = active;
+    this.interactiveColorDragLayerId = active ? (layerId ?? null) : null;
+  }
+
+  isInteractiveColorDrag(layerId?: string): boolean {
+    if (!this.interactiveColorDrag) return false;
+    if (!layerId || this.interactiveColorDragLayerId === null) return true;
+    return this.interactiveColorDragLayerId === layerId;
+  }
+
   private buildContentSignature(
     layer: FragmentLayer,
+    asset: LoadedAssetRuntime,
     masks: Map<string, MaskRuntime>,
     options?: {
       skipDevelop?: boolean;
@@ -761,8 +980,11 @@ export class FragmentBitmapCache {
           )
           .join(';');
 
+    const rawStateSig = asset.isRaw ? `raw:${asset.rawVersion ?? 0}` : 'std';
+
     return [
       layer.assetId,
+      rawStateSig,
       outerLen,
       layer.mask.holes.length,
       p0[0].toFixed(2),
@@ -820,12 +1042,26 @@ export class FragmentBitmapCache {
       options?.scaleOverride ??
       Math.max(layer.transform.scaleX, layer.transform.scaleY) * viewportZoom * dpr;
     const bucket = pickScaleBucket(rawScale);
-    const contentSig = this.buildContentSignature(layer, masks, options);
-    const signature = `${contentSig}|${bucket.toFixed(2)}`;
+
+    const settledMaxSide =
+      asset.isRaw && this.maxPreviewSide >= 1024 ? 1536 : this.maxPreviewSide;
+    const isDraggingThisLayer =
+      this.interactiveColorDrag &&
+      (this.interactiveColorDragLayerId === null ||
+        this.interactiveColorDragLayerId === layer.id);
+    const effectiveMaxSide = isDraggingThisLayer
+      ? Math.min(settledMaxSide, 512)
+      : settledMaxSide;
+
+    const hasLinearNow = Boolean(asset.isRaw && asset.hash && linearRawCache.has(asset.hash));
+    const contentSig = this.buildContentSignature(layer, asset, masks, options);
+    const signature = `${contentSig}|${bucket.toFixed(2)}|ms${effectiveMaxSide}`;
 
     const existing = this.entries.get(cacheKey);
+    const needsLinearUpgrade = Boolean(existing && hasLinearNow && !existing.renderedWithLinear16);
     if (
       existing &&
+      !needsLinearUpgrade &&
       (existing.signature === signature ||
         (this.playbackPinned && existing.contentSig === contentSig))
     ) {
@@ -839,7 +1075,7 @@ export class FragmentBitmapCache {
       asset,
       masks,
       bucket,
-      this.maxPreviewSide,
+      effectiveMaxSide,
       undefined,
       {
         skipDevelop: options?.skipDevelop,
@@ -856,6 +1092,7 @@ export class FragmentBitmapCache {
         key: cacheKey,
         signature,
         contentSig,
+        renderedWithLinear16: hasLinearNow,
       },
       options?.protectKeys
     );
@@ -867,29 +1104,40 @@ export class FragmentBitmapCache {
    */
   private getOrRenderAdjustmentMaskBuffer(params: {
     layer: FragmentLayer;
+    asset: LoadedAssetRuntime;
+    masks: Map<string, MaskRuntime>;
     am: AdjustmentMaskLayer;
     amIndex: number;
     baseDevBitmap: RenderedFragmentBitmap;
     baseContentSig: string;
     baseKeySuffix: string;
+    skipLayerMask: boolean;
+    skipAdjustmentMaskIds: ReadonlySet<string>;
     protectKeys?: ReadonlySet<string>;
   }): RenderedFragmentBitmap | null {
     const {
       layer,
+      asset,
+      masks,
       am,
       amIndex,
       baseDevBitmap,
       baseContentSig,
       baseKeySuffix,
+      skipLayerMask,
+      skipAdjustmentMaskIds,
       protectKeys,
     } = params;
     const cacheKey = `${layer.id}::adj_${am.id}_${baseKeySuffix}`;
     const contentSig = `${baseContentSig}|adjfull:${am.id}:${JSON.stringify(am.develop)}`;
     const signature = `${contentSig}|${baseDevBitmap.scale.toFixed(3)}|${baseDevBitmap.canvas.width}x${baseDevBitmap.canvas.height}`;
+    const hasLinearNow = Boolean(asset.isRaw && asset.hash && linearRawCache.has(asset.hash));
 
     const existing = this.entries.get(cacheKey);
+    const needsLinearUpgrade = Boolean(existing && hasLinearNow && !existing.renderedWithLinear16);
     if (
       existing &&
+      !needsLinearUpgrade &&
       existing.canvas.width === baseDevBitmap.canvas.width &&
       existing.canvas.height === baseDevBitmap.canvas.height &&
       (existing.signature === signature ||
@@ -902,6 +1150,42 @@ export class FragmentBitmapCache {
 
     const w = baseDevBitmap.canvas.width;
     const h = baseDevBitmap.canvas.height;
+
+    if (hasLinearNow) {
+      const otherSkipped = new Set(skipAdjustmentMaskIds);
+      otherSkipped.delete(am.id);
+      const rawRendered = rasterizeFragmentToCanvas(
+        layer,
+        asset,
+        masks,
+        baseDevBitmap.scale,
+        Math.max(w, h),
+        undefined,
+        {
+          skipLayerMask,
+          skipAdjustmentMaskIds: otherSkipped,
+          forceFullAdjustmentMaskId: am.id,
+        }
+      );
+      if (
+        rawRendered &&
+        rawRendered.canvas.width === w &&
+        rawRendered.canvas.height === h
+      ) {
+        return this.storeEntry(
+          cacheKey,
+          {
+            ...rawRendered,
+            key: cacheKey,
+            signature,
+            contentSig,
+            renderedWithLinear16: true,
+          },
+          protectKeys
+        );
+      }
+    }
+
     const adjCanvas = document.createElement('canvas');
     adjCanvas.width = w;
     adjCanvas.height = h;
@@ -925,6 +1209,7 @@ export class FragmentBitmapCache {
         key: cacheKey,
         signature,
         contentSig,
+        renderedWithLinear16: false,
       },
       protectKeys
     );
@@ -1037,7 +1322,7 @@ export class FragmentBitmapCache {
       ctx.globalAlpha = 1;
       ctx.drawImage(devBitmap.canvas, 0, 0, w, h);
 
-      const baseContentSig = this.buildContentSignature(layer, masks, {
+      const baseContentSig = this.buildContentSignature(layer, asset, masks, {
         skipLayerMask: hasMaskAnim,
         skipAdjustmentMaskIds: animatedAdjIdSet,
       });
@@ -1050,11 +1335,15 @@ export class FragmentBitmapCache {
         if (!mr) continue;
         const fullAdj = this.getOrRenderAdjustmentMaskBuffer({
           layer,
+          asset,
+          masks,
           am,
           amIndex: idx,
           baseDevBitmap: devBitmap,
           baseContentSig,
           baseKeySuffix: devKeySuffix ?? 'base',
+          skipLayerMask: hasMaskAnim,
+          skipAdjustmentMaskIds: animatedAdjIdSet,
           protectKeys: frameProtectKeys,
         });
         if (!fullAdj) continue;

@@ -4,6 +4,8 @@ import {
   createDefaultColorAdjustments,
   type FragmentLayer,
 } from '@core/document/types';
+import { float32ToFloat16 } from '@core/imaging/float16';
+import { linearRawCache } from '@engine/media/linearRawCache';
 import {
   FragmentBitmapCache,
   VideoEdgeStyleCache,
@@ -1009,5 +1011,95 @@ describe('Pixel-Level Canvas 2D Compositing (developMix, Animated Adjustment & L
     expect(Math.abs(outsidePx[0] - 80)).toBeLessThanOrEqual(2);
     expect(insidePx[0]).toBeGreaterThan(145);
     expect(insidePx[3]).toBe(255);
+  });
+
+  it('upgrades proxy8 to 16-bit Float16 linear RAW on wake, retains lin16 across sleepAll(), and scopes 512px drag gear per layer', () => {
+    linearRawCache.sleepAll();
+    const w = 800;
+    const h = 600;
+    const hash = 'raw_comp_hash';
+
+    // Fallback 8-bit proxy is completely blown-out white [255, 255, 255, 255] (zero chroma left in 8-bit)
+    const rawAsset: LoadedAssetRuntime = {
+      ...makeTestAsset(w, h, [255, 255, 255, 255]),
+      id: 'asset_raw',
+      hash,
+      isRaw: true,
+      rawVersion: 1,
+    };
+
+    const layer = makeTestLayer(w, h, {
+      id: 'layer_raw_1',
+      assetId: 'asset_raw',
+      appearance: {
+        ...createDefaultAppearance(),
+        paperGrain: 0,
+        color: {
+          ...createDefaultColorAdjustments(),
+          exposure: -1.5,
+          highlights: -100,
+        },
+      },
+    });
+    const bgLayer = makeTestLayer(w, h, {
+      id: 'layer_bg_2',
+      assetId: 'asset_raw',
+    });
+
+    const masks = new Map<string, MaskRuntime>();
+    const cache = new FragmentBitmapCache(120 * 1024 * 1024, 1024);
+
+    // 1. While linearRawCache is empty (sleeping), fallback proxy8 renders neutral gray (R == G == B)
+    const proxyRender = cache.getOrRender(layer, rawAsset, masks, 1, 1)!;
+    const proxyMid = readPixel(proxyRender.canvas, 200, 150);
+    expect(Math.abs(proxyMid[0] - proxyMid[2])).toBeLessThanOrEqual(1);
+
+    // 2. Wake 16-bit Float16 Smart Preview with colorful overexposed highlight [R=2.4, G=1.1, B=0.25]
+    const linW = 64;
+    const linH = 48;
+    const f16Rgb = new Uint16Array(linW * linH * 3);
+    for (let i = 0; i < f16Rgb.length; i += 3) {
+      f16Rgb[i] = float32ToFloat16(2.4);
+      f16Rgb[i + 1] = float32ToFloat16(1.1);
+      f16Rgb[i + 2] = float32ToFloat16(0.25);
+    }
+    linearRawCache.put(hash, { width: linW, height: linH, f16Rgb, toneHint: null });
+
+    // Cache automatically detects proxy8 -> lin16 upgrade even without bumping rawVersion!
+    const linRender = cache.getOrRender(layer, rawAsset, masks, 1, 1)!;
+    const fullSettledWidth = linRender.canvas.width;
+    expect(fullSettledWidth).toBe(804);
+    const linMid = readPixel(linRender.canvas, 200, 150);
+    expect(linMid[0]).toBeGreaterThan(linMid[1] + 25);
+    expect(linMid[1]).toBeGreaterThan(linMid[2] + 25);
+
+    // 3. Video Play / LRU eviction calls sleepAll() -> cache MUST retain the lin16 bitmap instead of regressing to gray proxy8!
+    linearRawCache.sleepAll();
+    expect(linearRawCache.totalBytes).toBe(0);
+    const afterSleepRender = cache.getOrRender(layer, rawAsset, masks, 1, 1)!;
+    const afterSleepMid = readPixel(afterSleepRender.canvas, 200, 150);
+    expect(afterSleepMid[0]).toBe(linMid[0]);
+    expect(afterSleepMid[1]).toBe(linMid[1]);
+    expect(afterSleepMid[2]).toBe(linMid[2]);
+
+    // 4. Layer-scoped 512px interactive drag gear caps ONLY the active dragging layer!
+    linearRawCache.put(hash, { width: linW, height: linH, f16Rgb, toneHint: null });
+    cache.setInteractiveColorDrag(true, 'layer_raw_1');
+    const draggedLayer = {
+      ...layer,
+      appearance: {
+        ...layer.appearance,
+        color: { ...layer.appearance.color, exposure: -1.2 },
+      },
+    };
+    const dragBmp = cache.getOrRender(draggedLayer, rawAsset, masks, 1, 1)!;
+    const bgBmp = cache.getOrRender(bgLayer, rawAsset, masks, 1, 1)!;
+    expect(dragBmp.canvas.width).toBeLessThanOrEqual(512);
+    expect(bgBmp.canvas.width).toBe(fullSettledWidth);
+
+    cache.setInteractiveColorDrag(false);
+    const settledBmp = cache.getOrRender(draggedLayer, rawAsset, masks, 1, 1)!;
+    expect(settledBmp.canvas.width).toBe(fullSettledWidth);
+    linearRawCache.sleepAll();
   });
 });
